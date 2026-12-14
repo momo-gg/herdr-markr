@@ -30,15 +30,28 @@ In Agents, show the session name, status, and linked worktree. Highlight working
 
 ## Built from
 
+To install the [Markr source files](https://github.com/momo-gg/herdr-markr/tree/main/mods/markr), follow the [installation steps](#watch-out). The command palette works without a layout change.
+
+`Open Markr` and `Markr: Annotate agent selection` come from `mod.json`. To show Annotate automatically beside selected text, keep this optional button visible in the tab row:
+
+```json
+{
+  "id": "review-toggle",
+  "type": "block",
+  "size": { "px": 92 },
+  "content": { "mod": "markr", "props": { "role": "toggle" } }
+}
+```
+
+Only a docked layout needs this stack:
+
 ```text
-tab row (optional)
-  review-toggle: 92 px block, markr, props.role = toggle
-review-body: optional stack, active = main
+review-body: stack, active = main
   main: existing terminal block
   review: markr block, props.role = panel
 ```
 
-- Set `place` to `none` in `mods/markr/mod.json`. Register `Open Markr` with `mod.open` and name `markr`. Use `layout.select` only with the matching stack. Keep existing controls and shortcuts.
+- The manifest sets `place` to `none`. Use `mod.open` with the name `markr` for the overlay. Use `layout.select` only with the matching stack.
 - In `main.js`, read `theme()`, `settings()`, `props()`, `layout()`, and `window()`. Use GPUI lists for files and diff rows. Use selectable `TextView.markdown` blocks for plans. Use Herdr's bundled icons. Skip live work during `checking()`.
 - Combine `spaces()`, `focused()`, `panes()`, `agents()`, and `terminals()` in `model.js`. Use `pickFolder` and `pickFiles` for manual choices. Use `watchFolder` to detect local changes.
 - Read the selected terminal rows for an annotation. Use `openOverlay` for the prompt and editor. On macOS, query Reduce Motion with `osascript` before animating the transition.
@@ -48,7 +61,25 @@ review-body: optional stack, active = main
 
 ## Watch out
 
-The helper expects `mods/markr/review.py`. Do not overwrite another mod or assume a renamed folder works. Preserve the active layout. The palette alone does not provide the always-visible selection listener.
+To install Markr for a local Space:
+
+1. Find the app home on the host that runs the Herdr window. Use `HERDR_APP_HOME` if set, then `XDG_CONFIG_HOME/herdr-app`, otherwise `.config/herdr-app` in the host user's home folder. With WSL, use the Windows profile, not the Linux home folder.
+2. Read `<app home>/AGENTS.md`. Run `herdr-app status` on that host. If either fails, make sure that you are using the right host and app home. If the guide or window is still unavailable, stop and ask the user to open Herdr.
+3. If `<app home>/mods/markr` exists, stop and ask the user. Do not overwrite or rename it. Markr expects `mods/markr/review.py`.
+4. Read this recipe and every file in `mods/markr/` from the same commit. Explain what Markr reads, runs, writes, and sends. Do not install the optional skill, send messages, or post to GitHub.
+5. On Windows, look at Settings > Machines > This computer. If Herdr uses WSL, run `wslpath -u "<Windows app home>"` in the active distribution. If it fails, stop and report the failure. Use the resulting Linux path for the helper.
+6. Make sure that Herdr can run Git and Python 3.9+ with SQLite. Run these commands in Herdr's command environment. With WSL, use the active distribution. If either command fails, stop and report the failure.
+
+   ```sh
+   git --version
+   python3 -I -B -c "import sqlite3, sys; assert sys.version_info >= (3, 9)"
+   ```
+
+7. Copy only the reviewed `mods/markr/` folder to `<app home>/mods/markr/`. Run the [installation checks](#done-when) before you offer the button.
+
+The button for Annotate is optional. Before editing a layout, show the proposed change and ask for approval. If the layout has a single tabs block, explain how you would wrap it in a row. Without approval, keep the palette installation.
+
+For a shipped layout, use `layout.clone` to make a personal copy first. Preserve existing tabs, controls, row height, and shortcuts. After adding the button, try it and make sure that the original tabs still work. Inspect `herdr-app status` again.
 
 Skip remote Spaces. Use local branch records without fetching. Worktree changes can include edits by other people or processes. A snapshot cannot identify the author.
 
@@ -58,9 +89,20 @@ Review messages can include file paths, quoted selections, and earlier replies. 
 
 ## Done when
 
-- Run `herdr-app check ~/.config/herdr-app/mods/markr`. Open the installed mod and inspect `herdr-app status` for errors.
+For installation, run these checks:
+
+1. On the host, run `herdr-app check "<app home>/mods/markr"`. Markr skips live helper calls during this check.
+2. In Herdr's command environment, run the empty scan below. For WSL, substitute the Linux path from `wslpath` for `<app home>`. Pass the JSON as one argument. Expect an empty `trees` list and no `error` or `gitError`.
+
+   ```sh
+   python3 -I -B "<app home>/mods/markr/review.py" '{"action":"scan","folders":[],"bases":[]}'
+   ```
+
+3. Open Markr from the palette in a local Space. Inspect `herdr-app status` on the host for errors. Report any checks you could not run.
+
+For manual testing after installation:
+
 - Open a nested directory. Confirm that the nearest checkout appears and that branch review leaves the checkout unchanged.
 - Switch from Session notes to Worktrees & Branches and back. The bars stay aligned at the same window width.
 - Comment on a passage and a changed line. Reopen each discussion from its marker.
 - Save a session note locally. Reply in place without losing the quote or previous messages. Confirm the recipient before sending.
-- Open Markr from the palette and the optional button. Close it and confirm that the original tabs remain available.

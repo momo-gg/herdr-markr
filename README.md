@@ -8,44 +8,13 @@ Review Git changes, comment on Markdown plans, and annotate agent replies in [He
 
 ## Install
 
-You need Herdr App, Git, and Python 3.9+ with SQLite. Use a local Herdr Space.
-
-Paste this prompt into your coding agent:
+Paste this into your coding agent:
 
 ```text
-Install Markr from https://github.com/momo-gg/herdr-markr as a Herdr mod.
-Read ~/.config/herdr-app/AGENTS.md, RECIPE.md, and the mod files first.
-Explain what the mod reads, runs, writes, and sends before you install it.
-Make sure that Herdr can run git and python3 with sqlite3.
-If ~/.config/herdr-app/mods/markr/ already exists, stop and ask me.
-Copy the contents of mods/markr/ to ~/.config/herdr-app/mods/markr/.
-Add the Markr button from the README to my existing tab row for Annotate.
-Preserve every other button and shortcut. Ask if the layout needs other changes.
-Run herdr-app check ~/.config/herdr-app/mods/markr and inspect herdr-app status.
-Do not install the optional agent skill, send messages, or post anything.
+Read https://github.com/momo-gg/herdr-markr/blob/main/RECIPE.md and install Markr in Herdr.
 ```
 
-Choose **Open Markr** in the Herdr command palette.
-
-<details>
-<summary>Manual installation and the Markr button</summary>
-
-1. Inspect [the mod files](mods/markr/). Stop if `~/.config/herdr-app/mods/markr/` already exists.
-2. Copy `mods/markr/` to `~/.config/herdr-app/mods/markr/`.
-3. Run `herdr-app check ~/.config/herdr-app/mods/markr`.
-
-The palette works without a layout change. For **Annotate**, add this button to your existing tab row:
-
-```json
-{
-  "id": "review-toggle",
-  "type": "block",
-  "size": { "px": 92 },
-  "content": { "mod": "markr", "props": { "role": "toggle" } }
-}
-```
-
-</details>
+In a local Space, choose **Open Markr** from the Herdr command palette. To see **Annotate** beside selected text, ask your agent to add the Markr button.
 
 ## Annotate a response
 

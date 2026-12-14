@@ -72,12 +72,32 @@ function locationName(anchor) {
   return side==="old" ? range+" (original)" : range;
 }
 const palette = t => [t.surface,t.foreground,t.muted,t.raised,t.accent].map(s => s.slice(0,7));
-const script = () => appHome() + "/mods/markr/review.py";
-function replyHelper(mode) {
+// Herdr keeps appHome on Windows but passes command arguments to WSL unchanged.
+class HelperError extends Error {}
+
+let guestHome;
+function linuxAppHome(host, distro) {
+  if (guestHome?.host === host && guestHome.distro === distro) return guestHome.path;
+  const entry = {host, distro};
+  guestHome = entry;
+  entry.path = convertAppHome(host).catch(() => {
+    if (guestHome === entry) guestHome = null;
+    throw new HelperError("Cannot convert the Herdr folder for WSL. Check wslpath and the Windows drive mount.");
+  });
+  return entry.path;
+}
+
+async function convertAppHome(host) {
+  const result = await exec("wslpath", ["-u", host], {timeout:5000});
+  const path = result.stdout.replace(/\r?\n$/, "");
+  if (result.code || !path.startsWith("/") || /[\r\n\0]/.test(path)) throw new Error();
+  return path;
+}
+function replyHelper(mode, path) {
   if (mode === "skill") return null;
   if (mode === "cli") return "markr";
   if (mode === "local") return "~/.local/bin/markr";
-  const path = script(), prefix = typeof home === "function" && home()+"/";
+  const prefix = typeof home === "function" && home()+"/";
   const relative = prefix && path.startsWith(prefix);
   const file = relative ? path.slice(prefix.length) : path;
   return "python3 -I -B " + (relative ? "~/" : "") + "'" + file.replace(/'/g, "'\\''") + "'";
@@ -251,10 +271,28 @@ function saveSort(table,field,descending) {
 async function request(args) {
   const payload = JSON.stringify(args);
   if (payload.length > 96000) throw new Error("Too much text. Share fewer open comments at a time.");
-  const result = await exec("python3", ["-I", "-B", script(), payload], { timeout: 20000 });
-  if (result.code) throw new Error("Cannot run the local Git reader. Check Python 3 and Git.");
-  const output = JSON.parse(result.stdout);
-  if (output.error) throw new Error(output.error);
+  const distro = window()?.platform === "windows" && settings()?.wsl;
+  const base = distro ? await linuxAppHome(appHome(), distro) : appHome();
+  const path = base + "/mods/markr/review.py";
+  let result;
+  try {
+    result = await exec("python3", ["-I", "-B", path, payload], { timeout: 20000 });
+  } catch (e) {
+    if (/timed? out|timeout/i.test(e.message)) throw new HelperError("The Markr helper timed out. Check the result before retrying.");
+    throw new HelperError("Cannot start python3. Check Python 3.9+ in "+(distro ? "the active WSL distribution." : "Herdr's command environment."));
+  }
+  if (result.code) {
+    if (/can't open file|cannot open file/i.test(result.stderr))
+      throw new HelperError("Python cannot open mods/markr/review.py. Check the installation folder and its permissions.");
+    if (/_?sqlite3/i.test(result.stderr))
+      throw new HelperError("Python cannot load SQLite. Install Python with sqlite3 support.");
+    throw new HelperError("The Markr helper failed. Check the installed mod files and Python version.");
+  }
+  let output;
+  try { output = JSON.parse(result.stdout); }
+  catch { throw new HelperError("The Markr helper returned an invalid response. Check the installed mod files."); }
+  if (output.error) throw new HelperError(output.error);
+  if (args.share) output.helper = replyHelper(output.replyMode, path);
   return output;
 }
 
@@ -923,8 +961,8 @@ export default class Markr extends View {
           result = await request({ action: "scan", folders: c.folders, bases: this.bases, sessionScope:sessionKey(c.id),
             names: c.names, pinned, selected });
           if (job !== this.epoch || contextKey(current()) !== this.key) return;
-          this.error = result.missed ? "Some folders are unavailable." : null;
-          if (result.annotationError) this.error="Cannot read new session notes. Try Refresh.";
+          this.error = result.gitError || (result.missed ? "Some folders are unavailable." : null);
+          if (result.annotationError) this.error="Cannot read session notes. Check access to data/markr-threads and refresh.";
           if (result.annotations?.length) this.importAnnotations(c.id,result.annotations,cx);
           this.repositories = result.repositories;
           this.missing = result.missing;
@@ -1104,16 +1142,17 @@ export default class Markr extends View {
       let data;
       try {
         data=await shareThreads(scope,source.app,[note],{annotation:note.sessionTitle || null});
-      } catch {
+      } catch (e) {
         this.sending=false;
-        notify({title:"Not sent",body:"Could not save the reply thread. Check local storage and try again.",level:"error"});
+        const body = e instanceof HelperError ? e.message : "Could not save the reply thread. Check local storage and try again.";
+        notify({title:"Not sent",body,level:"error"});
         c.notify();
         return;
       }
       let failure=statusChanged;
       if (popup===Markr.popup && context===contextKey(current()) && window()?.visible &&
           Date.now()-started<=5000 && this.matches(source,expected)) {
-        const message=feedback(sessionTree(),[{...note,code:data.threads[note.id].code}],replyHelper(data.replyMode));
+        const message=feedback(sessionTree(),[{...note,code:data.threads[note.id].code}],data.helper);
         try { failure=await deliver(source,expected,message); }
         catch { failure=noReceipt; }
       }
@@ -1887,8 +1926,8 @@ export default class Markr extends View {
         const data = await request({ action: "threads", scope, ids: this.notes.map(n => n.id) });
         if (scope !== this.scope) return;
         this.mail = data.threads;
-      } catch {
-        if (scope === this.scope) this.error = "Could not read agent replies. Try Refresh.";
+      } catch (e) {
+        if (scope === this.scope) this.error = e instanceof HelperError ? e.message : "Could not read agent replies. Try Refresh.";
       } finally {
         if (this.fetching===scope) this.fetching = null;
         c.notify();
@@ -1936,8 +1975,8 @@ export default class Markr extends View {
         await request({action:"threads", scope, ...op});
         this.updating = false;
         if (this.scope === scope) commit(c);
-      } catch {
-        if (scope === this.scope) this.error = "Could not update the shared thread. Retry.";
+      } catch (e) {
+        if (scope === this.scope) this.error = e instanceof HelperError ? e.message : "Could not update the shared thread. Retry.";
       } finally {
         this.updating = false;
         c.notify();
@@ -2044,7 +2083,7 @@ export default class Markr extends View {
     const intro=this.decision ? "Please revise the plan and return it for review before implementing.\n\n" : "";
     return intro+groups.map(({tree,scope,selected}) => feedback(tree,selected.map(n=>
       shared ? {...n,code:shared.get(scope).threads[n.id].code} : n
-    ),shared && replyHelper(shared.get(scope).replyMode))).join("\n\n");
+    ),shared?.get(scope).helper)).join("\n\n");
   }
 
   prepare() {
@@ -2127,8 +2166,9 @@ export default class Markr extends View {
         const shared = new Map();
         for (const g of groups) {
           if (!g.selected.length) continue;
-          const {threads,replyMode} = await shareThreads(g.scope,copy ? null : recipient.app,g.selected);
-          shared.set(g.scope,{threads,replyMode});
+          const data = await shareThreads(g.scope,copy ? null : recipient.app,g.selected);
+          const {threads} = data;
+          shared.set(g.scope,data);
           const latest = read(noteKey(g.scope),[]);
           if (JSON.stringify(latest) !== JSON.stringify(g.notes)) throw new Error("Comments changed.");
           g.notes = latest.map(n=>threads[n.id] ? {...n,shared:true,paused:false} : n);
@@ -2187,7 +2227,7 @@ export default class Markr extends View {
         } else this.receipt = copy ? "Copied with local reply instructions." : "Sent to "+agentName(recipient)+". Threads stay open.";
       } catch(e) {
         if (batch === this.batch) {
-          const message = e.message?.startsWith("The plan changed") || e.message===statusChanged ? e.message :
+          const message = e instanceof HelperError || e.message===statusChanged ? e.message :
             e.message==="Comments changed." ? "Comments changed. Refresh before sending." : problem;
           if (direct) this.sendErrors.set(direct.id,message);
           else this.receipt = message;
@@ -4074,12 +4114,18 @@ export default class Markr extends View {
     if (this.popup) return this.annotationForm(t);
     if (this.toggle) {
       const stack = dock(layout()), open = stack?.active === "review";
-      return h_flex().size_full().items_end().bg(t.chrome)
+      const iconOnly = this.toggleWidth < 38 + 3.2*sizes().ui;
+      return h_flex().id("markr-toggle").size_full().items_end().overflow_hidden().bg(t.chrome)
+        .on_size_change(({width},c)=>{
+          const available = width/(Number(settings().zoom) || 1);
+          if (available !== this.toggleWidth) { this.toggleWidth=available; c.notify(); }
+        })
         .when(!checking() && !open,el=>this.watchSelection(el))
-        .child(h_flex().h(35).items_center()
-        .child(button(t, "review-tab", "Markr", () => stack ? run("layout.select",
+        .child(h_flex().w_full().h_full().max_h(35).items_center().justify_center()
+        .child(button(t, "review-tab", iconOnly ? "" : "Markr", () => stack ? run("layout.select",
           { stack: "review-body", child: open ? "main" : "review" }) : run("mod.open", {name:"markr"}),
-          { active: open, glyph: "git-compare", tip: open ? "Return to terminals" : "Review changes and plans" })));
+          { active: open, glyph: "git-compare", tip: open ? "Close Markr and return to terminals" : "Open Markr to review changes and plans" })
+          .max_h_full().max_w_full().overflow_hidden()));
     }
     const showing = !checking() && this.visible();
     if (!checking() && !showing) {

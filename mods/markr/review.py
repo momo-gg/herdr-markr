@@ -1039,6 +1039,13 @@ def pending_annotations(scope):
 
 
 def threads(req):
+    try:
+        return thread_request(req)
+    except (OSError, sqlite3.Error) as error:
+        raise ValueError("Cannot access the thread database. Check permissions and free space in data/markr-threads.") from error
+
+
+def thread_request(req):
     # Only explicitly shared threads enter the mailbox. The UI owns resolutions.
     path = DATA / "threads.db"
     if not path.exists() and not req.get("share"):
@@ -1174,7 +1181,11 @@ def main():
     elif action == "resolve":
         response = resolve(request["path"], request.get("exact", False))
     elif action == "scan":
-        response = discover(request)
+        if shutil.which("git"):
+            response = discover(request)
+        else:
+            response = dict(trees=[], repositories=[], missing=[], suggestions=[],
+                            gitError="Git is unavailable. Add git to PATH in the environment where Herdr runs commands.")
         if request.get("sessionScope"):
             try:
                 response["annotations"] = pending_annotations(request["sessionScope"])

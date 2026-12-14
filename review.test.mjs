@@ -26,6 +26,16 @@ function fixture(t) {
   return { root, parent, git, write };
 }
 
+test("a missing Git executable is distinct from an empty Space",t=>{
+  const {root}=fixture(t);
+  const input={action:"scan",folders:[root],bases:[],sessionScope:"s"};
+  const result=JSON.parse(execFileSync("python3",["-I","-B","-c",
+      'import os,runpy,sys;os.environ["PATH"]="";sys.argv.pop(0);runpy.run_path(sys.argv[0],run_name="__main__")',
+      script,JSON.stringify(input)],{encoding:"utf8"}));
+  assert.match(result.gitError,/Git/);
+  assert.deepEqual(result.annotations,[]);
+});
+
 test("multiple worktrees, merge base, index, working files, renames, untracked plans", t => {
   const { root, parent, write, git } = fixture(t);
   write("plan.md", "# Plan\n\nFirst.\n");
@@ -280,6 +290,117 @@ async function panelFixture(overrides = {}) {
   };
   return {open, cx, settle, requests, stored};
 }
+
+test("WSL runs the helper from the Windows app home and keeps repository paths in Linux", async () => {
+  const space={id:"s",active:true,folder:"/home/user/repo",tabs:[]};
+  const host=String.raw`D:\My Tools\Herdr`, guest="/drives/d/My Tools/Herdr";
+  const calls=[];
+  const {open,cx,settle}=await panelFixture({
+    window:()=>({platform:"windows",visible:true}),settings:()=>({wsl:"Ubuntu"}),
+    spaces:()=>[space],agents:()=>[],panes:()=>[],terminals:()=>[],focused:()=>null,appHome:()=>host,
+    exec:async(cmd,args)=>{
+      calls.push([cmd,...args]);
+      return cmd==="wslpath" ? {code:0,stdout:guest+"\n"} :
+        {code:0,stdout:JSON.stringify({trees:[],repositories:[],missing:[],suggestions:[]})};
+    }
+  });
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  p.scan(cx,true);
+  await settle();
+  assert.equal(p.error,null);
+  assert.deepEqual(calls[0],["wslpath","-u",host]);
+  assert.equal(calls.length,3);
+  for (const call of calls.slice(1)) {
+    assert.deepEqual(call.slice(0,4),["python3","-I","-B",guest+"/mods/markr/review.py"]);
+    assert.deepEqual(JSON.parse(call[4]).folders,[space.folder]);
+  }
+});
+
+test("native hosts bypass wslpath and switching the WSL distribution or app home resets the cache",async()=>{
+  const space={id:"s",active:true,tabs:[]},calls=[];
+  let platform,wsl,host;
+  const {open,cx,settle}=await panelFixture({
+    window:()=>({platform,visible:true}),settings:()=>({wsl}),appHome:()=>host,
+    spaces:()=>[space],agents:()=>[],panes:()=>[],terminals:()=>[],focused:()=>null,
+    exec:async(cmd,args)=>{
+      calls.push(cmd==="wslpath" ? args[1] : args[2]);
+      return cmd==="wslpath" ? {code:0,stdout:"/mount/"+wsl+"\r\n"} :
+        {code:0,stdout:'{"trees":[],"repositories":[],"missing":[],"suggestions":[]}'};
+    }
+  });
+  const p=open();
+  for ([platform,host,wsl] of [["linux","/app","Ubuntu"],["macos","/custom"],["windows","C:\\App"],
+      ["windows","C:\\App","Ubuntu"],["windows","C:\\App","Debian"],["windows","D:\\App","Debian"]]) {
+    p.switchView(spaceContext(space,null,[],[],[]),cx);
+    await settle();
+    assert.equal(p.error,null);
+  }
+  assert.deepEqual(calls,["/app/mods/markr/review.py","/custom/mods/markr/review.py","C:\\App/mods/markr/review.py",
+    "C:\\App","/mount/Ubuntu/mods/markr/review.py","C:\\App","/mount/Debian/mods/markr/review.py",
+    "D:\\App","/mount/Debian/mods/markr/review.py"]);
+});
+
+test("WSL retries a failed conversion and never passes a relative path to Python",async()=>{
+  const space={id:"s",active:true,tabs:[]}, failures=[];
+  let calls=0;
+  const {open,cx,settle}=await panelFixture({
+    window:()=>({platform:"windows",visible:true}),settings:()=>({wsl:"Ubuntu"}),
+    spaces:()=>[space],agents:()=>[],panes:()=>[],terminals:()=>[],focused:()=>null,
+    appHome:()=>"C:\\Herdr",exec:async cmd=>{
+      if (cmd==="wslpath") {
+        calls++;
+        if (calls===1) throw new Error("raw command failure");
+        return {code:0,stdout:calls===2?"relative":"/mnt/c/Herdr\n"};
+      }
+      return {code:0,stdout:'{"trees":[],"repositories":[],"missing":[],"suggestions":[]}'};
+    }
+  });
+  const visit=()=>{
+    const p=open();
+    p.switchView(spaceContext(space,null,[],[],[]),cx);
+    return p;
+  };
+  const a=visit(), b=visit();
+  await settle();
+  assert.equal(calls,1);
+  failures.push(a.error,b.error);
+  const c=visit();
+  await settle();
+  failures.push(c.error);
+  for (const message of failures) assert.match(message,/wslpath/);
+  const d=visit();
+  await settle();
+  assert.equal(d.error,null);
+  assert.equal(calls,3);
+});
+
+test("helper failures identify the missing dependency without exposing stderr or retrying",async()=>{
+  const space={id:"s",active:true,tabs:[]};
+  for (const [failure,expected] of [
+    [null,/python3/i],
+    ["python3: can't open file 'private': [Errno 2] No such file",/review\.py/],
+    ["ModuleNotFoundError: No module named '_sqlite3'",/SQLite/],
+    ["unrelated error",/Markr helper/]
+  ]) {
+    let runs=0;
+    const {open,cx,settle}=await panelFixture({
+      spaces:()=>[space],agents:()=>[],panes:()=>[],terminals:()=>[],focused:()=>null,
+      exec:async()=>{
+        runs++;
+        if (!failure) throw new Error("cannot run python3: private");
+        return {code:1,stderr:failure+" private"};
+      }
+    });
+    const p=open();
+    p.switchView(spaceContext(space,null,[],[],[]),cx);
+    await settle();
+    assert.match(p.error,expected);
+    assert.doesNotMatch(p.error,/private/);
+    assert.equal(runs,1);
+  }
+});
 
 test("browser combines tree, list, status and search without changing review totals", async () => {
   const ui = await panelFixture();
@@ -951,6 +1072,33 @@ test("Space pins survive reopening, stay local, and can be forgotten independent
   assert.deepEqual(Array.from((await open()).repositories,r=>r.root),[api]);
 });
 
+test("the optional toggle fits short tab rows and keeps an accessible action in narrow slots",async()=>{
+  const heights=[],labels=[];
+  let resize, name;
+  const box=()=>new Proxy({}, {get:(_,key,el)=>(...args)=>{
+    if (key==="when" && args[0]) args[1](el);
+    if (key==="h") heights.push(args[0]);
+    if (key==="child" && typeof args[0]==="string") labels.push(args[0]);
+    if (key==="on_size_change") resize=args[0];
+    if (key==="accessibility_label") name=args[0];
+    return el;
+  }});
+  const {open,cx}=await panelFixture({props:()=>({role:"toggle"}),theme:()=>({}),layout:()=>({}),
+    settings:()=>({zoom:1.5}),h_flex:box,svg:box});
+  const toggle=open();
+  toggle.render(cx);
+  assert.ok(heights.every(h=>h<=30));
+  assert.ok(labels.includes("Markr"));
+  resize({width:60,height:45},cx);
+  labels.length=0;
+  toggle.render(cx);
+  assert.ok(!labels.includes("Markr"));
+  assert.match(name,/Markr/);
+  resize({width:138,height:45},cx);
+  toggle.render(cx);
+  assert.ok(labels.includes("Markr"));
+});
+
 test("standalone control, idle scans, burst handling and foreground catch-up", async () => {
   const { readFileSync } = await import("node:fs");
   const { runInNewContext } = await import("node:vm");
@@ -1268,6 +1416,60 @@ test("annotation button and shortcut share a private, selection-bound popup",asy
   assert.equal(panel.notes.length,4);
   assert.equal(panel.comment.value(),"unrelated draft");
   assert.equal(panel.edit.id,"draft");
+});
+
+async function sendTestNote(overrides) {
+  const space={id:"s",active:true,tabs:[]}, agent={space:"s",address:"t1",app:"codex",status:"idle"};
+  const messages=[];
+  const {open,cx,settle}=await panelFixture({
+    spaces:()=>[space],agents:()=>[agent],focused:()=>null,terminals:()=>[],panes:()=>[],notify(){},
+    hc:async args=>{messages.push(args.at(-1));return {code:0};},
+    ...overrides
+  });
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[agent],[]),cx);
+  await settle();
+  p.acceptCapture({id:"one",source:agent,path:"codex t1",body:"Explain",
+    anchor:{kind:"session",label:"Session",quote:"Why?"}},cx);
+  p.sendSessionNote(cx,p.notes[0],"idle");
+  await settle();
+  return {p,cx,settle,messages};
+}
+
+test("inaccessible thread storage prevents sending and identifies the folder to check",async t=>{
+  const {copyFileSync}=await import("node:fs");
+  const {parent}=fixture(t), mod=join(parent,"mods","markr");
+  mkdirSync(mod,{recursive:true});
+  copyFileSync(script,join(mod,"review.py"));
+  writeFileSync(join(parent,"data"),"blocked");
+  const {p,messages}=await sendTestNote({appHome:()=>parent,
+    exec:async(cmd,args)=>({code:0,stdout:execFileSync(cmd,args,{encoding:"utf8"})})
+  });
+  assert.equal(messages.length,0);
+  assert.equal(p.notes[0].body,"Explain");
+  assert.match(p.sendErrors.get("one"),/data\/markr-threads/);
+});
+
+test("WSL agent replies use the same helper and thread store as Markr",async t=>{
+  const {copyFileSync}=await import("node:fs");
+  const {parent}=fixture(t), guest=join(parent,"Pat's App"), mod=join(guest,"mods","markr");
+  mkdirSync(mod,{recursive:true});
+  const helper=join(mod,"review.py");
+  copyFileSync(script,helper);
+  const {p,cx,settle,messages}=await sendTestNote({
+    window:()=>({platform:"windows",visible:true}), settings:()=>({wsl:"Ubuntu"}),
+    appHome:()=>"D:\\Pat's App",home:()=>"/home/pat",
+    exec:async(cmd,args)=>cmd==="wslpath" ? {code:0,stdout:guest+"\n"} :
+      {code:0,stdout:execFileSync(cmd,args,{encoding:"utf8"})}
+  });
+  assert.equal(messages.length,1);
+  const code=messages[0].match(/ reply ([A-Z2-9]{10}) /)[1];
+  assert.ok(messages[0].includes("python3 -I -B '"+helper.replaceAll("'","'\\''")+"' reply "+code));
+  const reply=execFileSync("python3",["-I","-B",helper,"reply",code,"Details"],{encoding:"utf8"});
+  assert.equal(JSON.parse(reply).ok,true);
+  p.refreshReplies(cx);
+  await settle();
+  assert.equal(p.replies(p.notes[0])[0].body,"Details");
 });
 
 test("popup send stays in standalone chat and restores the thread after a restart",async t=>{
