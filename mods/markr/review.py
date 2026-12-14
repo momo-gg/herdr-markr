@@ -229,17 +229,24 @@ def fingerprint(root, f):
         return [f["status"], f["old"], f["add"], f["delete"], None]
 
 
-def summary(root, branch, head, target, checkpoint=None):
+def summary(root, branch, head, target, checkpoint=None, *, only=None):
     protect_worktree_filters(root)
     base, fork, reason = ("Snapshot", checkpoint["head"], "Since snapshot") if checkpoint else base_at(root, branch, head, target)
     if not fork:
         fork = git(root, "hash-object", "-t", "tree", "--stdin").strip()
     options = ["--no-renames"] if checkpoint else []
-    raw = git(root, *DIFF, *options, "--raw", "--numstat", "-z", fork, "--")
+    # Keep both paths of a rename for protection checks. A finding needs no line totals.
+    if only is None:
+        options.append("--numstat")
+    raw = git(root, *DIFF, *options, "--raw", "-z", fork, "--")
     files = changes(raw)
-    others = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--")
-    budget = 8 * MAX_TEXT
+    if only is not None:
+        files = {only: files[only]} if only in files else {}
+    others = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", *([only] if only else []))
+    budget = 8 * MAX_TEXT if only is None else 0
     for name in filter(None, others.split("\0")):
+        if only is not None and name != only:
+            continue
         path = relative(name)
         entry = dict(path=path, old=path, status="A", add=None, delete=0, untracked=True)
         if path in files:
@@ -1038,6 +1045,28 @@ def pending_annotations(scope):
         db.close()
 
 
+def finding_quote(data, number, side):
+    if side == "new" and (data.get("added") or data.get("appended")):
+        lines = data["text"].removesuffix("\n").split("\n") if data["text"] else []
+        if 0 < number <= len(lines):
+            return lines[number - 1].removesuffix("\r")
+    old = new = None
+    for row in data.get("patch", "").split("\n"):
+        if row.startswith("@@ "):
+            header = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", row)
+            if header:
+                old, new = map(int, header.groups())
+        elif row.startswith("diff --git "):
+            old = new = None
+        elif old is not None and row and row[0] in " +-":
+            if (side == "old" and row[0] == "-" and old == number) or (
+                    side == "new" and row[0] == "+" and new == number):
+                return row[1:].removesuffix("\r")
+            old += row[0] != "+"
+            new += row[0] != "-"
+    raise ValueError("Choose a changed line. Use --old for a deleted line.")
+
+
 def threads(req):
     try:
         return thread_request(req)
@@ -1048,7 +1077,7 @@ def threads(req):
 def thread_request(req):
     # Only explicitly shared threads enter the mailbox. The UI owns resolutions.
     path = DATA / "threads.db"
-    if not path.exists() and not req.get("share"):
+    if not path.exists() and not req.get("share") and "findings" not in req:
         return {"error": "Thread unavailable."} if "key" in req else {"threads": {}}
     os.umask(0o077)
     DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1091,6 +1120,27 @@ def thread_request(req):
             return {"ok": True}
 
         scope = hashlib.sha256(req["scope"].encode()).hexdigest()
+        if "findings" in req:
+            target = req["findings"]
+            review = json.dumps([scope, target["head"], target["fork"]])
+            db.execute("""CREATE TABLE IF NOT EXISTS findings (
+                review TEXT, id TEXT, note TEXT, PRIMARY KEY(review,id))""")
+            if "finding" in req:
+                note = req["finding"]
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT COUNT(*) FROM findings WHERE review=?", (review,)).fetchone()[0] >= 100:
+                    if not db.execute("SELECT 1 FROM findings WHERE review=? AND id=?", (review, note["id"])).fetchone():
+                        raise ValueError("This review has 100 findings. Dismiss some before adding more.")
+                db.execute("INSERT OR IGNORE INTO findings VALUES(?,?,?)",
+                           (review, note["id"], json.dumps(note)))
+                db.commit()
+                return {"ok": True, "id": note["id"]}
+            if req.get("dismiss"):
+                db.execute("DELETE FROM findings WHERE review=? AND id=?", (review, req["dismiss"]))
+                db.commit()
+            rows = db.execute("SELECT note FROM findings WHERE review=? ORDER BY rowid", (review,))
+            return {"threads": {}, "findings": [json.loads(row[0]) for row in rows]}
+
         if "annotation" in req or "receipt" in req or req.get("imported"):
             db.execute("""CREATE TABLE IF NOT EXISTS annotations (
                 scope TEXT, id TEXT, title TEXT, delivery TEXT, PRIMARY KEY(scope,id),
@@ -1130,9 +1180,59 @@ def thread_request(req):
         db.close()
 
 
+def terminal_space():
+    address = os.environ.get("HC_TERMINAL_ID", "")
+    if re.fullmatch(r"t[0-9]+", address):
+        try:
+            data = json.loads(subprocess.check_output(["hc", "get", "--json", address],
+                              stderr=subprocess.DEVNULL, timeout=3))
+            if data["address"] == address and data["labels"].get("herdr.space"):
+                return data["labels"]["herdr.space"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            pass
+    raise ValueError("Cannot identify the Herdr Space. Supply --space ID.")
+
+
+def add_finding(args):
+    import argparse
+    parser = argparse.ArgumentParser(prog="markr finding", description="Leave a local finding on a changed line in the current Git worktree.")
+    parser.add_argument("--space", help="Local Herdr Space ID (defaults to this terminal's Space)")
+    parser.add_argument("--base", help="Target branch or HEAD, as selected in Markr")
+    parser.add_argument("--old", action="store_true", help="Use a removed line from the original file")
+    parser.add_argument("path", help="Path relative to the repository root")
+    parser.add_argument("line", type=int)
+    parser.add_argument("message")
+    opts = parser.parse_args(args)
+    if opts.space is None:
+        opts.space = terminal_space()
+    root = root_of(Path.cwd())
+    path, body = relative(opts.path), opts.message.strip()
+    if not root or private(root, path):
+        raise ValueError("Choose an unprotected file in the current Git worktree.")
+    if not opts.space.strip() or len(opts.space) > 256 or not 0 < len(body) <= 8000 or opts.line < 1:
+        raise ValueError("Provide a Space ID, positive line number and a message of up to 8000 characters.")
+    branch, head = branch_at(root)
+    tree = summary(root, branch, head, opts.base, only=path)
+    file = next((f for f in tree["files"] if f["path"] == path), None)
+    if not file or file["protected"] or file.get("binary"):
+        raise ValueError("Choose a changed text file in this review.")
+    side = "old" if opts.old else "new"
+    quote = finding_quote(preview(dict(tree, file=file)), opts.line, side)
+    if len(quote) > 2000 or branch_at(root) != (branch, head) or fingerprint(root, file) != file["stamp"]:
+        raise ValueError("The line is too long or the file changed. Check the diff and try again.")
+    anchor = {"kind": "lines", "side": side, "from": opts.line, "to": opts.line,
+              "label": f"{side} L{opts.line}", "quote": quote}
+    note = dict(path=path, body=body, anchor=anchor)
+    note["id"] = "finding-" + hashlib.sha256(json.dumps(note).encode()).hexdigest()[:32]
+    note["created"] = int(time.time() * 1000)
+    scope = json.dumps([opts.space, str(root), branch], ensure_ascii=False, separators=(",", ":"))
+    return threads(dict(scope=scope, findings=dict(head=head, fork=tree["fork"]), finding=note))
+
+
 USAGE = """markr read THREAD
 markr reply THREAD "message"
 markr addressed THREAD "summary"
+markr finding [--space ID] [--base BRANCH] [--old] PATH LINE "message"
 """
 
 
@@ -1143,6 +1243,9 @@ def main():
         print(USAGE)
         return
     action = args[0]
+    if action == "finding":
+        print(json.dumps(add_finding(args[1:])))
+        return
     if action in ("read", "reply", "addressed"):
         if len(args) != (2 if action == "read" else 3):
             if cli:

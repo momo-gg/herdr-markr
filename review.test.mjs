@@ -233,6 +233,18 @@ test("file dates use local birth and edit times, with missing paths left unknown
   assert.equal(gone.created,null);
 });
 
+test("file roles use the path and prioritize generated output over tests and configuration",async()=>{
+  const {fileRole}=await import("./mods/markr/model.js");
+  for (const [role,paths] of Object.entries({
+    source:["src/watch.ts","lib/configure.py","src/testimony.js","builder/main.go"],
+    tests:["tests/api.go","src/app.spec.tsx","src/index_test.go","pkg/test_reader.py","ui/__tests__/Home.dart"],
+    config:["tsconfig.app.json","package.json",".github/workflows/test.yml","vite.config.ts","src/.eslintrc","Cargo.toml"],
+    docs:["README","docs/api/intro.rst","notes/PLAN.MD","CHANGELOG.md","guide.mdx"],
+    generated:["pnpm-lock.yaml","package-lock.json","ui/build/out.js","api/data.g.dart","src/__generated__/types.ts",
+      "test/hello.snap","vendor/map.min.js","src/app.js.map","tests/service_pb2.py"]
+  })) for (const path of paths) assert.equal(fileRole(path),role,path);
+});
+
 test("file browser groups folders, reveals search matches, filters status and sorts unknown values last", async () => {
   const { browseFiles } = await import("./mods/markr/model.js");
   const files = [
@@ -399,6 +411,41 @@ test("helper failures identify the missing dependency without exposing stderr or
     assert.match(p.error,expected);
     assert.doesNotMatch(p.error,/private/);
     assert.equal(runs,1);
+  }
+});
+
+test("generated changes fold into a summary in tree and list views without reducing totals",async()=>{
+  const {open}=await panelFixture();
+  const p=open();
+  const files=[
+    {path:"api.ts",status:"A",add:9,delete:0},
+    {path:"package-lock.json",status:"M",add:12,delete:1},
+    {path:"dist/api.js",status:"D",add:0,delete:13},
+    {path:"dist/icon.png",status:"A",binary:true}
+  ];
+  p.tree={root:"/test",files};
+  for (const flat of [false,true]) {
+    p.fileOptions({flat,generatedOpen:false,query:"",role:null,status:null});
+    const index=p.browser();
+    assert.equal(index.count,4);
+    assert.equal(index.total,4);
+    assert.equal(index.done.size,0);
+    assert.equal(index.roles.get("generated"),3);
+    assert.equal(index.rows.length,2);
+    assert.equal(index.rows[0].role,"source");
+    const group=index.rows[1];
+    assert.equal(group.closed,true);
+    assert.equal(group.count,3);
+    assert.deepEqual(group.generated,{added:12,removed:14,unknown:1});
+    p.fileOptions({generatedOpen:true,sort:"lines"});
+    assert.deepEqual(p.browser().rows.slice(2).map(r=>r.path),["dist/api.js","package-lock.json","dist/icon.png"]);
+    p.fileOptions({generatedOpen:false,query:"LOCK"});
+    assert.equal(p.browser().rows.find(r=>r.file).path,"package-lock.json");
+    p.fileOptions({query:"",role:"generated",status:"M"});
+    assert.equal(p.browser().rows[0].file,files[1]);
+    p.fileOptions({status:null,role:"source"});
+    assert.equal(p.browser().count,1);
+    assert.equal(p.browser().total,4);
   }
 });
 
@@ -899,6 +946,215 @@ test("handoff selects only an installed Markr skill and matching launcher", asyn
   assert.equal(mode(null,"/bin"),"local");
   symlinkSync("/bin/false",join(parent,"markr"));
   assert.equal(mode("other",parent),"local");
+});
+
+test("the sidebar reveals agent findings explicitly, walks the diff and flags stale quotes",async()=>{
+  const tree={root:"/repo",branch:"main",head:"abc",fork:"abc",files:[{path:"a.js"},{path:"dist/b.js"}]};
+  const items=tree.files.map(({path},i)=>({id:"finding-"+i,path,created:123,body:"Check "+path,
+    anchor:{kind:"lines",side:"new",from:1,to:1,label:"new L1",quote:"after"}}));
+  const clicks={},labels=[],lists={},tracked=[];
+  const el=()=>new Proxy({},{
+    get:(node,k,chain)=>(...args)=>{
+      if (k==="when" && args[0]) args[1](chain);
+      if (k==="id") node.id=args[0];
+      if (k==="track_focus") tracked.push([node.id,args[0]]);
+      if (k==="on_click") clicks[node.id]=args[0];
+      if (k==="child" && typeof args[0]==="string") labels.push(args[0]);
+      return chain;
+    }
+  });
+  const {open,cx,settle}=await panelFixture({div:el,h_flex:el,v_flex:el,svg:el,Input:{new:el},settings:()=>({}),
+    Scrollbar:{vertical:el},v_virtual_list:(id,count,keyHeight,key,render)=>{
+      render({start:0,end:count});
+      const list={size_full:()=>list,track_scroll:()=>list,on_item_click:click=>{lists[id]=click;return el();}};
+      return list;
+    },exec:async(_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      const data=req.findings?{findings:items}:{patch:req.file.path==="a.js"?
+        "@@ -1 +1 @@\n-before\n+after":"@@ -1,2 +1,2 @@\n after\n-before\n+changed"};
+      return {code:0,stdout:JSON.stringify(data)};
+    }});
+  cx.focus_handle=()=>({focus(){}});
+  const p=open(),t=new Proxy({},{get:()=>"#888888"});
+  p.space="s";p.width=1040;p.height=700;
+  p.selectTree(tree,cx);
+  const render=()=>{labels.length=0;p.sidebar(t,cx);p.viewer(t);};
+  render();
+  assert.ok(tracked.some(([id,handle])=>id==="file-role-trigger" && handle===p.triggerFocus));
+  assert.equal(tracked.filter(([,handle])=>handle===p.triggerFocus).length,2);
+  assert.ok(labels.includes("Agent findings"));
+  assert.ok(!labels.includes("Check a.js"));
+  assert.ok(labels.includes("Generated"));
+  lists.paths("1",cx);
+  render();
+  assert.ok(labels.includes("dist/b.js"));
+  clicks.findings({},cx);await settle();render();
+  assert.ok(labels.includes("Check a.js"));
+  lists.findings("0",cx);await settle();render();
+  assert.ok(labels.includes("Next"));
+  clicks["finding-next"]({},cx);await settle();render();
+  assert.equal(p.file.path,"dist/b.js");
+  assert.ok(labels.includes("Original line changed"));
+  assert.equal(p.cursor,-1);
+  clicks["finding-prev"]({},cx);await settle();render();
+  assert.equal(p.file.path,"a.js");
+  assert.equal(p.rows[p.cursor].text,"after");
+  clicks["hide-findings"]({},cx);render();
+  assert.ok(!labels.includes("Check a.js"));
+});
+
+test("agent findings stay hidden until requested and navigate without entering the outgoing review",async()=>{
+  const tree={root:"/repo",branch:"main",head:"abc",fork:"abc",files:[{path:"a.js"},{path:"dist/b.js"}]};
+  const list=tree.files.map(({path},i)=>({id:"finding-"+i,path,body:"Review "+path,
+    anchor:{kind:"lines",side:"new",from:1,to:1,label:"new L1",quote:"after"}}));
+  const calls=[];
+  const {open,cx,settle}=await panelFixture({exec:async(_,args)=>{
+    const req=JSON.parse(args.at(-1));
+    calls.push(req);
+    if (req.action==="preview") return {code:0,stdout:JSON.stringify({patch:"@@ -1 +1 @@\n-before\n+after"})};
+    return {code:0,stdout:JSON.stringify({threads:{},findings:list.filter(n=>n.id!==req.dismiss)})};
+  }});
+  const p=open();
+  p.space="s";
+  p.selectTree(tree,cx);
+  await settle();
+  assert.equal(calls.length,0);
+  assert.ok(!p.findings);
+  p.toggleFindings(cx);
+  await settle();
+  assert.equal(calls[0].scope,scopeKey("s",tree));
+  assert.deepEqual(calls[0].findings,{head:"abc",fork:"abc"});
+  assert.equal(p.file,null);
+  assert.equal(p.findings.items.length,2);
+  p.visitFinding(list[0].id,cx);
+  await settle();
+  assert.equal(p.file.path,"a.js");
+  assert.equal(p.rows[p.cursor].text,"after");
+  assert.equal(p.thread,list[0].id);
+  assert.equal(p.outgoing().length,0);
+  assert.equal(p.notes.length,0);
+  p.visitFinding(list[1].id,cx);
+  await settle();
+  assert.equal(p.file.path,"dist/b.js");
+  assert.equal(p.rows[p.cursor].text,"after");
+  p.loadFindings(cx,list[1].id);
+  await settle();
+  assert.equal(p.findings.items.length,1);
+  assert.equal(p.thread,null);
+  p.visitFinding(list[0].id,cx);
+  await settle();
+  p.toggleFindings(cx);
+  assert.ok(!p.findings);
+  assert.equal(p.thread,null);
+  assert.equal(p.file.path,"a.js");
+});
+
+test("open findings refresh with the mailbox, and switching bases discards a late response",async()=>{
+  const tree={root:"/repo",branch:"main",head:"abc",fork:"abc",files:[]};
+  let release,tick,requests=0;
+  const {open,cx,settle}=await panelFixture({window:()=>({visible:true,active:true}),exec:async()=>{
+    requests++;
+    if (requests===2) await new Promise(resolve=>{release=resolve;});
+    return {code:0,stdout:'{"findings":[{"id":"finding-one"}]}'};
+  }});
+  cx.timer.every=(_,f)=>{tick=f;};
+  const p=open();
+  p.space="s";
+  p.selectTree(tree,cx);
+  p.toggleFindings(cx);
+  await settle();
+  p.mailDirty=true;
+  tick(cx);
+  assert.equal(requests,2);
+  p.selectTree({...tree,fork:"other"},cx);
+  release();
+  await settle();
+  assert.ok(!p.findings);
+  p.mailDirty=true;
+  tick(cx);
+  await settle();
+  assert.equal(requests,2);
+});
+
+test("filing a finding does not read other untracked files",t=>{
+  const {root,write}=fixture(t);
+  write("unrelated.txt","not part of this review");
+  write("code.js","changed");
+  const check=[
+    "import runpy,sys",
+    "mod=runpy.run_path(sys.argv[1])",
+    "def guard(event,args):",
+    "    if event=='open' and str(args[0]).endswith('unrelated.txt'): raise AssertionError(args[0])",
+    "sys.addaudithook(guard)",
+    "mod['add_finding'].__globals__['threads']=lambda request: request",
+    "mod['add_finding'](['--space','s','code.js','1','Check this.'])"
+  ];
+  execFileSync("python3",["-I","-B","-c",check.join("\n"),script],{cwd:root,stdio:"pipe"});
+});
+
+test("a local agent can add a finding from its own Herdr Space without a thread or explicit ID",async t=>{
+  const {root,write,parent}=fixture(t);
+  write("test.md","Verify the output.\n");
+  const submit=space=>execFileSync("python3",["-I","-B","-c",[
+    "import json,os,runpy,sys,subprocess",
+    "p=sys.argv.pop(1);m=runpy.run_path(p)",
+    "m['main'].__globals__['DATA']=m['Path'](sys.argv.pop(1))",
+    "space=sys.argv.pop(1);os.environ['HC_TERMINAL_ID']='t42'",
+    "def get(args, **opts):",
+    "    assert args==['hc','get','--json','t42']",
+    "    return json.dumps({'address':'t42','labels':{'herdr.space':space}})",
+    "subprocess.check_output=get",
+    "m['main']()"
+  ].join("\n"),script,join(parent,"db"),space,"finding","test.md","1","Show the expected output."],
+    {cwd:root,stdio:"pipe",encoding:"utf8"});
+  assert.equal(JSON.parse(submit("here")).ok,true);
+  assert.throws(()=>submit(""),/--space/);
+});
+
+test("markr finding starts an independent review on a changed line in the selected Space and worktree",async t=>{
+  const {root,git,write,parent}=fixture(t);
+  const {copyFileSync,chmodSync}=await import("node:fs");
+  const mod=join(parent,"mods","markr"),helper=join(mod,"review.py"),cli=join(parent,"markr");
+  mkdirSync(mod,{recursive:true});
+  copyFileSync(script,helper);
+  chmodSync(helper,0o700);
+  symlinkSync(helper,cli);
+  const add=(...args)=>JSON.parse(execFileSync(cli,["finding","--space","s",...args],
+    {cwd:root,stdio:"pipe",encoding:"utf8"}));
+  write("demo.ts","before\nsame\n");
+  git("add",".");git("commit","-qm","baseline");
+  write("demo.ts","after\nsame\n");
+  const tree=scan([root])[0],scope=scopeKey("s",tree);
+  const get=(extra={})=>JSON.parse(execFileSync("python3",["-I","-B",helper,JSON.stringify({
+    action:"threads",scope,findings:{head:tree.head,fork:tree.fork},...extra})],{encoding:"utf8"}));
+  const one=add("demo.ts","1","Check this change.");
+  assert.equal(one.ok,true);
+  const result=get();
+  assert.deepEqual(result.threads,{});
+  assert.equal(result.findings.length,1);
+  assert.equal(result.findings[0].id,one.id);
+  assert.equal(result.findings[0].body,"Check this change.");
+  assert.deepEqual(result.findings[0].anchor,{kind:"lines",side:"new",from:1,to:1,label:"new L1",quote:"after"});
+  assert.deepEqual(get({scope:scopeKey("s2",tree)}).findings,[]);
+  assert.deepEqual(get({scope:scopeKey("s",{...tree,branch:"other"})}).findings,[]);
+  assert.deepEqual(get({findings:{head:"other",fork:tree.fork}}).findings,[]);
+  assert.deepEqual(get({findings:{head:tree.head,fork:"other"}}).findings,[]);
+  assert.equal(add("demo.ts","1","Check this change.").id,one.id);
+  add("--old","demo.ts","1","Explain the removal.");
+  write("new.md","untracked\nnew text\n");
+  add("new.md","2","Clarify this plan.");
+  const found=get().findings;
+  assert.deepEqual(found.map(f=>f.anchor.quote),["after","before","new text"]);
+  assert.equal(found[1].anchor.side,"old");
+  write(".env","do not include");
+  git("add",".env");
+  symlinkSync("demo.ts",join(root,"link"));
+  for (const [file,line] of [["demo.ts",2],["demo.ts",10],["new.md",0],[".env",1],["link",1],["../demo.ts",1]]) {
+    assert.throws(()=>add(file,String(line),"wrong"),{status:1});
+  }
+  assert.equal(get().findings.length,3);
+  assert.equal(get({dismiss:one.id}).findings.length,2);
+  assert.deepEqual(get().findings.map(f=>f.id),found.slice(1).map(f=>f.id));
 });
 
 test("markr CLI replies to a shared note without exposing the internal request interface", async t => {
@@ -2347,6 +2603,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
       if (k==="id") {o.id=args[0];controls.set(o.id,{});}
       if (o.id && k==="on_click") controls.get(o.id).click=()=>args[0]({},cx);
       if (o.id && k==="on_size_change") controls.get(o.id).resize=width=>args[0]({width},cx);
+      if (o.id && k==="justify_end") controls.get(o.id).align="end";
       if (o.id && ["role","disabled","accessibility_label","tooltip","h","px","py","min_h","min_w"].includes(k)) controls.get(o.id)[k]=args[0];
       if (k==="child" && typeof args[0]==="string") labels.push(args[0]);
       return el;
@@ -2385,9 +2642,12 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   assert.ok(labels.some(label=>label.includes("Cmd+P")));
   assert.equal(controls.get("next-note").disabled,true);
   assert.ok(controls.has("browse-branches-0"));
-  for (const width of [540,810,1160]) {
+  for (const width of [1380,540,810,1160]) {
     p.width=width;
     draw();
+    assert.ok(!controls.has("share"));
+    assert.equal(controls.get("review-utilities").min_w ?? 0,0,"Do not reserve space for a hidden Send button");
+    assert.equal(controls.get("review-nav").align,"end","Right-align navigation even on its own row");
     assert.ok(labels.includes("Worktrees & Branches"),"Show both destinations at "+width);
     assert.match(controls.get("folder").accessibility_label,/Worktrees & Branches/);
     assert.equal(controls.get("file-controls")?.accessibility_label,"Filter changed files");
@@ -2432,8 +2692,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   draw();
   assert.ok(p.tree.session);
   assert.ok(!controls.has("trees"));
-  const toolWidth=controls.get("review-utilities").min_w;
-  assert.ok(toolWidth>0,"Leave room for the review action even with no open threads");
+  const topBar=controls.get("review-toolbar");
   const first={id:"old",path:"test t1",source:{space:"s",address:"t1"},body:"Earlier",captured:1700000000000,
     anchor:{kind:"session",label:"Session selection",quote:"Original text"}};
   p.notes=[{...first,delivery:{status:"Sent"}}];
@@ -2442,7 +2701,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   const backWidth=controls.get("back").min_w;
   const header=controls.get("review-page-bar");
   assert.ok(labels.includes("Review sent"));
-  assert.equal(controls.get("review-utilities").min_w,toolWidth);
+  assert.deepEqual(controls.get("review-toolbar"),topBar,"Keep toolbar spacing when the review action appears");
   controls.get("folder").click();
   draw();
   assert.ok(labels.includes("Space repositories"));
@@ -3038,6 +3297,17 @@ test("image review compares committed SVGs with local or staged copies and refus
   assert.equal(images(staged).after.width,9);
   write("demo.svg",icon(10).replace("<rect","<script/><rect"));
   assert.ok(images(tree).after.error);
+});
+
+test("continuous review includes folded files, but follows an explicit file role filter",async()=>{
+  const {open,cx}=await panelFixture({exec:async()=>({code:0,stdout:'{"items":[]}'})});
+  const p=open();
+  p.tree={root:"/repo",files:[{path:"a.js"},{path:"dist/a.js"}]};
+  p.continuous(cx);
+  assert.deepEqual(p.stream.files.map(f=>f?.path),["a.js","dist/a.js"]);
+  p.fileOptions({role:"generated"});
+  p.continuous(cx);
+  assert.deepEqual(p.stream.files.map(f=>f?.path),["dist/a.js"]);
 });
 
 test("continuous review honors filters and patch files stay isolated from the checkout",async t=>{

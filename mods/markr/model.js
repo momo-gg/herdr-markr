@@ -286,16 +286,42 @@ export function branchRows(rows, stats, query, sort) {
   return items.sort((a,b) => compareBy(value(a),value(b),descending) || compareBy(a.ref,b.ref,false));
 }
 
-export function browseFiles(files, {query = "", status, flat, closed, collapsed, sort = "path", reverse}) {
+const lockfiles=new Set(["package-lock.json","npm-shrinkwrap.json","yarn.lock","pnpm-lock.yaml","bun.lock","bun.lockb",
+  "cargo.lock","go.sum","composer.lock","gemfile.lock","podfile.lock","pubspec.lock","poetry.lock","uv.lock","pipfile.lock","packages.lock.json"]);
+
+export function fileRole(path) {
+  const p=path.toLowerCase(), name=fileName(p);
+  if (lockfiles.has(name) || /(^|\/)(__generated__|generated|dist|build|vendor|node_modules|__snapshots__)\//.test(p) ||
+      /(\.(min|generated|pb)\.[^.]+|\.g\.dart|\.freezed\.dart|_pb2(_grpc)?\.py|\.snap|\.map)$/.test(name)) return "generated";
+  if (/(^|\/)(tests?|__tests__|specs?|e2e|testdata)\//.test(p) ||
+      /(^test_|[._-](test|spec)([._-]|$))/.test(name)) return "tests";
+  if (markdown(name) || /(^|\/)(docs?|documentation)\//.test(p) ||
+      /^(readme|license|contributing|changelog|authors|notice)(\.|$)|\.(rst|adoc)$/.test(name)) return "docs";
+  if (/(^|\/)(\.github|\.circleci|config|configs)\//.test(p) ||
+      /(^\.|^dockerfile|^makefile|^go\.mod$|\.config\.|\.(jsonc?|ya?ml|toml|ini|cfg|conf|properties|xml)$)/.test(name)) return "config";
+  return "source";
+}
+
+export function browseFiles(files, {query = "", status, flat, closed, collapsed, sort = "path", reverse,
+    role, generatedOpen, progress, groupGenerated=true}) {
   const match = query.trim().toLowerCase();
   const folders = new Map(), rows = [], root = [];
+  const roles = new Map(), generated = [];
+  const group = groupGenerated && !role && !match && progress!=="open";
   let count = 0;
   for (const file of files) {
     if (status && status !== file.status) continue;
     if (match && !file.path.toLowerCase().includes(match) && !file.old?.toLowerCase().includes(match)) continue;
+    const kind = fileRole(file.path);
+    roles.set(kind,(roles.get(kind) || 0)+1);
+    if (role && role!==kind) continue;
     count++;
     const lines = file.add == null || file.delete == null ? null : file.add + file.delete;
     const value = sort === "lines" ? lines : file[sort];
+    if (group && kind==="generated") {
+      generated.push({file,path:file.path,name:flat ? fileName(file.path) : file.path,depth:1,value,role:kind});
+      continue;
+    }
     let level = root, depth = 0, path = "";
     if (!flat) {
       for (const name of file.path.split("/").slice(0,-1)) {
@@ -314,7 +340,7 @@ export function browseFiles(files, {query = "", status, flat, closed, collapsed,
         depth++;
       }
     }
-    level.push({file, path:file.path, name:fileName(file.path), depth, value});
+    level.push({file, path:file.path, name:fileName(file.path), depth, value, role:kind});
   }
   const descending = sort === "path" ? !!reverse : !reverse;
   function visit(level) {
@@ -329,7 +355,12 @@ export function browseFiles(files, {query = "", status, flat, closed, collapsed,
     }
   }
   visit(root);
-  return {rows, count, folders};
+  if (generated.length) {
+    rows.push({name:"Generated",depth:0,closed:!generatedOpen,count:generated.length,
+      generated:totals(generated.map(item=>item.file))});
+    if (generatedOpen) visit(generated);
+  }
+  return {rows, count, folders, roles};
 }
 
 export function diffRows(preview) {
@@ -569,6 +600,7 @@ export function lineAnchor(rows, a, b = a, column) {
 export function locateLines(rows, anchor) {
   if (anchor.kind !== "lines" || anchor.quote == null) return null;
   const column = anchor.side === "old" ? "old" : "next";
+  const changedKind=anchor.side==="old" ? "-" : "+";
   const count=anchor.to-anchor.from+1;
   const length=anchor.quoteLength ?? anchor.quote.length;
   if (!Number.isSafeInteger(count) || count<1 || count>rows.length || !Number.isSafeInteger(length) || length<0) return null;
@@ -582,7 +614,10 @@ export function locateLines(rows, anchor) {
   let budget=Math.max(1000000,2*(rows.length+length));
   for (let i=0; i<rows.length; i++) {
     const row=rows[i], last=row[column];
-    if (last==null || row.section!==anchor.section) {run=i+1;continue;}
+    if (last==null || row.section!==anchor.section || (anchor.changedOnly && row.kind!==changedKind)) {
+      run=i+1;
+      continue;
+    }
     if (i===run || rows[i-1]?.[column]!==last-1) {run=i;size=0;hash=0;}
     offsets[i%count]=size;
     hashes[i%count]=hash;

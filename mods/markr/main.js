@@ -22,6 +22,7 @@ const hostShortcuts={
 };
 const keysPath=()=>appHome()+"/keys.json";
 const BRANCH_PAGE = 12;
+const fileRoles = {source:"Source",tests:"Tests",config:"Configuration",docs:"Documentation",generated:"Generated"};
 const countField = field => ["ahead","behind","files","add","delete"].includes(field);
 const tint = (color, opacity) => color.slice(0, 7) + opacity;
 const gap = () => div().flex_1().min_w(0);
@@ -478,10 +479,11 @@ export default class Markr extends View {
       this.listen(c);
       if (this.queued) this.checkQueue(c);
       if (this.updating || this.sending || this.mode === "handoff") return;
-      if (this.mailDirty && (!this.fetching || this.fetching !== this.scope)
+      if (this.mailDirty && !this.findings?.loading && (!this.fetching || this.fetching !== this.scope)
           && !(this.mode === "inbox" && this.inbox?.loading)) {
         this.mailDirty = false;
         if (this.mode==="inbox") this.showInbox(c);
+        if (this.findings) this.loadFindings(c);
         this.refreshReplies(c);
       }
       if (this.busy || this.edit || this.mode || this.tool || this.loading || this.filter.manual || this.tree?.commit || this.tree?.layer) return;
@@ -845,7 +847,7 @@ export default class Markr extends View {
   }
 
   revealThread() {
-    const note=this.notes.find(n=>n.id===this.thread);
+    const note=this.notes.find(n=>n.id===this.thread) || this.findings?.items.find(n=>n.id===this.thread);
     if (!note) return;
     if (this.markdown && this.preview.text) {
       const match=locate(this.preview.text,note.anchor);
@@ -877,7 +879,7 @@ export default class Markr extends View {
     const roots = new Set(this.filter.manual || this.tree?.ref ? [] :
       this.trees.filter(t => !t.plan && !t.session && t.root !== home() && t.root !== "/").map(t => t.root));
     const mail = appHome() + "/data/markr-threads";
-    if (this.notes.some(n => n.shared) || (this.mode==="inbox" && this.inbox?.hasShared)) roots.add(mail);
+    if (this.findings || this.notes.some(n => n.shared) || (this.mode==="inbox" && this.inbox?.hasShared)) roots.add(mail);
     for (const dir of this.blockedWatches) if (!roots.has(dir)) this.blockedWatches.delete(dir);
     for (const [dir,w] of this.watchers) {
       if (!roots.has(dir)) { this.watchers.delete(dir); w.pending?.cancel(); }
@@ -926,6 +928,7 @@ export default class Markr extends View {
 
   switchView(c, cx) {
     this.stopWatching();
+    this.findings=null;
     this.branches=null;
     this.workJob=this.pulls=this.post=null;
     this.ignored=null;
@@ -1329,10 +1332,10 @@ export default class Markr extends View {
     this.capture();
     if (!this.scope || !this.tree) return;
     this.lastTree.set(this.space, {scope:this.scope, root:this.tree.root, plan:this.tree.plan});
-    const {query, status, closed} = this.filter;
+    const {query, status, closed, role, generatedOpen} = this.filter;
     this.positions.set(this.scope, {path:this.file?.path, rendered:this.markdown || this.pendingRender,
       version:this.editVersion,
-      query, status, closed, collapsed:this.filter.collapsed, since:this.since});
+      query, status, closed, role, generatedOpen, collapsed:this.filter.collapsed, since:this.since});
   }
 
   filesTarget() {
@@ -1360,6 +1363,8 @@ export default class Markr extends View {
     const changed = key !== this.scope;
     if (changed || manual) this.response=this.noteAgent=null;
     const before = this.tree;
+    if (this.findings && (changed || tree?.head!==before?.head || tree?.fork!==before?.fork || tree?.checkpoint))
+      this.hideFindings();
     if (changed && tree?.session && before && !before.session) this.reviewBeforeNotes=before;
     if (changed) this.fromAgents=this.openMenu=null;
     const saved = changed && this.positions.get(key);
@@ -1374,7 +1379,7 @@ export default class Markr extends View {
       this.resetFile();
       const query = saved?.query || "";
       const closed = saved?.collapsed === this.filter.collapsed && saved?.closed || new Set();
-      this.filter = { ...this.filter, query, status:saved?.status, closed };
+      this.filter = { ...this.filter, query, status:saved?.status, closed, role:saved?.role, generatedOpen:saved?.generatedOpen };
       if (this.search.value() !== query) this.search.set_value(query);
     }
     this.tree = tree;
@@ -1943,6 +1948,54 @@ export default class Markr extends View {
     this.thread = id;
     this.foldedNotes.delete(id);
     this.expanded.add(id);
+  }
+
+  hideFindings() {
+    if (this.findings?.items.some(n=>n.id===this.thread)) this.thread=null;
+    this.findings=null;
+  }
+
+  toggleFindings(cx) {
+    if (this.findings) return this.hideFindings();
+    const tree=this.tree;
+    if (!tree || tree.plan || tree.session || tree.checkpoint || tree.commit || tree.layer || tree.error) return;
+    this.findingScroll ??= VirtualListScrollHandle.new();
+    this.findings={items:[]};
+    this.loadFindings(cx);
+  }
+
+  loadFindings(cx,dismiss) {
+    const panel=this.findings;
+    if (!panel || panel.loading) return;
+    const {head,fork}=this.tree, scope=this.scope;
+    panel.loading=true;
+    panel.error=null;
+    cx.spawn(async c=>{
+      try {
+        const data=await request({action:"threads",scope,findings:{head,fork},dismiss});
+        if (this.findings!==panel) return;
+        const items=data.findings;
+        for (const note of items) note.anchor={...note.anchor,changedOnly:true};
+        if (panel.items.some(n=>n.id===this.thread) && !items.some(n=>n.id===this.thread)) this.thread=null;
+        panel.items=items;
+      } catch (e) {
+        panel.error=e.message || "Could not load findings. Try again.";
+      } finally {
+        panel.loading=false;
+        if (this.findings===panel) c.notify();
+      }
+    });
+  }
+
+  visitFinding(id,cx) {
+    const note=this.findings?.items.find(n=>n.id===id);
+    if (!note || this.edit || this.busy) return;
+    const file=this.tree.files.find(f=>f.path===note.path && !f.protected);
+    if (file) this.open(file,cx,false);
+    else this.resetFile();
+    this.thread=id;
+    this.findingScroll.scroll_to_item(this.findings.items.indexOf(note),"center");
+    if (this.preview) this.revealThread();
   }
 
   replies(n) {
@@ -2920,7 +2973,7 @@ export default class Markr extends View {
       this.branchSearch.blur();
       fn(cx);
     };
-    const nav=toolbar("review-nav","Review views").flex_wrap().min_w(0)
+    const nav=toolbar("review-nav","Review views").flex_wrap().justify_end().min_w(0)
       .when(stacked,el=>el.w_full())
       .child(button(t, "folder", "Worktrees & Branches",jump(() => {
         this.mode = this.mode==="worktrees" ? null : "worktrees";
@@ -2942,8 +2995,7 @@ export default class Markr extends View {
       }),{compact,active:!!sessions,off:locked || !this.space,tip:"Session notes on selected agent text in this Space"}))
       .child(button(t,"inbox","Agents",jump(cx=>this.mode==="inbox" ? this.mode=null : this.showInbox(cx)),
         {compact,tip:"Agents, linked worktrees and open threads",active:this.mode==="inbox",off:locked || !this.space}));
-    const toolWidth=3*(compact?24:controlHeight())+Math.ceil(sizes().ui*10)+24;
-    const utilities=toolbar("review-utilities","Markr tools").gap(2).min_w(toolWidth).justify_end()
+    const utilities=toolbar("review-utilities","Markr tools").gap(2)
       .when(open.length>0,el=>el.child(button(t,"share",unsent.length?sendLabel+" ("+unsent.length+")":"Review sent",
         cx=>this.handoff(cx),{compact,primary:unsent.length>0,off:!!this.edit || !!this.tree?.error || this.sending || this.updating ||
           (off && this.mode!=="notes"),tip:"Review notes and send to one agent at a time"})))
@@ -2961,7 +3013,7 @@ export default class Markr extends View {
       }, {compact,off:(off && !browsing && this.mode!=="inbox") || this.busy,glyph:this.busy?"spinner":"refresh",
         tip:this.busy?"Reading changes":"Refresh review"}))
       .child(button(t,"settings","",cx=>this.command("settings",cx),{compact,off,glyph:"settings",tip:"Review settings"}));
-    return toolbar("review-toolbar","Markr").flex_wrap().min_h(barHeight()).px(compact?8:12).py(8).bg(t.chrome).border_b(1).border_color(t.border)
+    return toolbar("review-toolbar","Markr").flex_wrap().justify_end().min_h(barHeight()).px(compact?8:12).py(8).bg(t.chrome).border_b(1).border_color(t.border)
       .child(h_flex().flex_1().min_w(90).gap(8).items_center().tooltip("Markr / "+scope)
         .child(icon("git-compare",18).text_color(t.accent))
         .child(div().font_semibold().flex_none().child("Markr"))
@@ -3058,7 +3110,7 @@ export default class Markr extends View {
       if (change.manual) this.stopWatching();
       if (change.manual===false) this.catchUp=true;
     }
-    const listKeys=["query","status","progress","flat","collapsed","sort","reverse","patterns","showHidden","showIgnored"];
+    const listKeys=["query","status","role","progress","flat","collapsed","sort","reverse","patterns","showHidden","showIgnored"];
     if (listKeys.some(key=>key in change)) this.fileScroll.scroll_to_item(0,"top");
   }
 
@@ -3078,12 +3130,14 @@ export default class Markr extends View {
   }
 
   fileControls(t, index) {
-    const { sort, query, status, reverse } = this.filter;
+    const { sort, query, status, reverse, role } = this.filter;
+    const types=Object.entries(fileRoles).filter(([id])=>index.roles.has(id) || id===role)
+      .map(([id,name])=>[id,name+"  "+(index.roles.get(id) || 0)]);
     const sorts = {path:"Name", lines:"Lines", updated:"Updated", created:"Created"};
     const titles = {A:"Added", M:"Modified", D:"Deleted", R:"Renamed", C:"Copied", T:"Type changed", U:"Unmerged", "!":"Ignored"};
     const clear = () => {
       this.search.set_value("");
-      this.fileOptions({ query:"", status:null });
+      this.fileOptions({ query:"", status:null, role:null });
     };
     const control=(id,title,click,options)=>button(t,id,title,click,{compact:true,small:true,...options});
     return v_flex().flex_none().px(10).pt(9).pb(4).gap(7)
@@ -3109,17 +3163,43 @@ export default class Markr extends View {
           }, {active:sort === field,tip:field === sort ? "Reverse the order" :
             field === "lines" ? "Added plus deleted lines" : "Sort by " + name.toLowerCase()});
         }))))
+      .when(types.length>1 || !!role,el=>el.child(h_flex().items_center().gap(4).flex_wrap()
+        .child(meta("File type",t).pl(4)).child(gap())
+        .child(this.selectOption(t,"file-role","File type",[[null,"All types"],...types],role || null,
+          value=>this.fileOptions({role:value}),this.width<650?142:172))))
       .child(h_flex().id("status-options").role("toolbar").accessibility_label("Change type").items_center().flex_wrap().gap(3)
         .child(control("any-status","All",() => this.fileOptions({status:null}),{active:!status,tip:"All change types"}))
         .children(Object.entries(titles).filter(([id]) => index.counts.has(id) || id === status)
           .map(([id,name]) => control("status-"+id,name + " " + (index.counts.get(id) || 0),
             () => this.fileOptions({status:status === id ? null : id}), {active:status === id,tip:"Show "+name.toLowerCase()+" files"}))))
-      .when(!!query || !!status, box => box.child(h_flex().items_center().px(4)
+      .when(!!query || !!status || !!role, box => box.child(h_flex().items_center().px(4)
         .child(label((titles[status] || "Matches") + "  " + index.count + " of " + index.total,t.muted))
         .child(gap()).child(button(t,"reset-files","Clear",clear))));
   }
 
+  findingList(t,paneWidth) {
+    const {items,loading,error}=this.findings;
+    const height=2*sizes().ui+30;
+    const row=(n,i)=>v_flex().h(height).px(12).gap(4).justify_center().cursor_pointer()
+      .when(n.id===this.thread,el=>el.bg(t.selected)).hover(s=>s.bg(t.hover))
+      .child(meta((i+1)+".  "+clean(n.path)+"  /  "+locationName(n.anchor),t).text_ellipsis_middle())
+      .child(label(clean(n.body),t.foreground));
+    return v_flex().w(paneWidth).h_full().min_h(0).flex_none().bg(t.chrome).border_r(1).border_color(t.border)
+      .child(toolbar("findings-tools","Agent findings").px(8).py(7).border_b(1).border_color(t.border)
+        .child(button(t,"hide-findings","Files",()=>this.hideFindings(),
+          {compact:true,glyph:"chevron-left",tip:"Hide findings and return to files"}))
+        .child(gap()).child(meta("Findings "+items.length,t))
+        .child(button(t,"reload-findings","",c=>this.loadFindings(c),
+          {compact:true,off:loading,glyph:"refresh",tip:"Reload agent findings"})))
+      .when(!!error,el=>el.child(hint(t,error)))
+      .when(!items.length && !error,el=>el.child(hint(t,loading?"Loading findings...":"No agent findings for this worktree and revision.")))
+      .when(!!items.length,el=>el.child(list("findings",items,height,(_,i)=>String(i),row,
+        (key,c)=>this.visitFinding(items[Number(key)]?.id,c),this.findingScroll)));
+  }
+
   sidebar(t, cx) {
+    const paneWidth=this.width<650 ? 224 : this.width<820 ? 256 : this.width<1100 ? 288 : 312;
+    if (this.findings) return this.findingList(t,paneWidth);
     const tree = this.tree, index = this.browser();
     const reviewTotal = index.total - (index.counts.get("!") || 0);
     const counts = new Map();
@@ -3131,6 +3211,16 @@ export default class Markr extends View {
       const f = item.file;
       const line = h_flex().h(height).pl(12 + Math.min(item.depth,6) * 12).pr(12).gap(6)
         .items_center().cursor_pointer().hover(s => s.bg(t.hover));
+      if (item.generated) {
+        const {added,removed,unknown}=item.generated;
+        const detail=item.count+" generated files, +"+added+" −"+removed+(unknown?", "+unknown+" uncounted":"");
+        return line.role("button").accessibility_label(detail).tooltip(detail)
+          .child(icon(item.closed?"chevron-right":"chevron-down",12))
+          .child(label("Generated",t.foreground).font_medium().min_w(0))
+          .child(meta(String(item.count),t).flex_none()).child(gap())
+          .child(stat(t,added,removed))
+          .when(unknown>0,el=>el.child(meta(unknown+" ?",t)));
+      }
       if (!f) return line.child(icon(item.closed ? "chevron-right" : "chevron-down",12))
         .child(icon("folder")).child(label(clean(item.name),t.foreground).min_w(0).font_medium())
         .child(meta(String(item.count),t).flex_none());
@@ -3142,7 +3232,7 @@ export default class Markr extends View {
       return line.when(this.file?.path === f.path, el => el.bg(t.selected))
         .child(div().w(12).text_size(sizes().meta).flex_none().font_semibold().text_color(color).child(f.status))
         .child(v_flex().flex_1().min_w(0).gap(2)
-          .child(div().truncate().text_ellipsis_middle().tooltip(clean(f.path)).child(clean(item.name))
+          .child(div().truncate().text_ellipsis_middle().tooltip(fileRoles[item.role]+"  /  "+clean(f.path)).child(clean(item.name))
             .when(this.file?.path===f.path,el=>el.font_semibold()))
           .when(this.filter.flat, el => el.child(meta(clean(detail),t).text_ellipsis_start())))
         .when(index.done.has(f.path),el=>el.child(icon("check",13).text_color(t.ansi2)))
@@ -3150,7 +3240,6 @@ export default class Markr extends View {
         .when(f.status==="!",el=>el.child(meta("Ignored",t)))
         .when(!tree.plan && f.status!=="!" && (f.add>0 || f.delete>0), el => el.child(stat(t, f.add, f.delete,true)));
     };
-    const paneWidth=this.width<650 ? 224 : this.width<820 ? 256 : this.width<1100 ? 288 : 312;
     const collapsed=index.rows.some(r=>r.children && r.closed);
     const tools=toolbar("review-tools","Review tools").flex_wrap().gap(4)
       .when(!tree.commit && !tree.layer && !tree.patch,el=>el.child(button(t,"rounds","Rounds",()=>{this.mode="rounds";},
@@ -3225,7 +3314,8 @@ export default class Markr extends View {
         (_, i) => String(i), row, (key, c) => {
           const item = index.rows[Number(key)];
           if (!item) return;
-          if (!item.file && !this.filter.query?.trim()) {
+          if (item.generated) this.fileOptions({generatedOpen:item.closed});
+          else if (!item.file && !this.filter.query?.trim()) {
             const closed = new Set(this.filter.closed);
             if (closed.has(item.path)) closed.delete(item.path); else closed.add(item.path);
             this.filter = { ...this.filter, closed };
@@ -3233,6 +3323,9 @@ export default class Markr extends View {
           c.notify();
         }, this.fileScroll)))
       .child(v_flex().flex_none().px(8).py(8).gap(4).border_t(1).border_color(t.border)
+        .when(!tree.plan && !tree.commit && !tree.layer && !tree.checkpoint,el=>el.child(
+          button(t,"findings","Agent findings",c=>this.toggleFindings(c),{compact:true,glyph:"chevron-right",
+            off:!!this.edit || this.busy,tip:"Show local findings from agents in this worktree"})))
         .child(tools)
         .child(meta(tree.plan ? "Local document" : tree.kind ? "Snapshot comparison" :
           (tree.reason==="Inferred" ? "Detected base" : tree.reason) + "  /  " + tree.fork.slice(0, 8),t).px(4).pt(4)));
@@ -3573,7 +3666,7 @@ export default class Markr extends View {
     if (!files) {
       const index=this.browser();
       files=browseFiles(index.visible.filter(f=>!f.protected && f.status!=="!"),
-        {...this.filter,flat:true}).rows.map(r=>r.file);
+        {...this.filter,flat:true,groupGenerated:false}).rows.map(r=>r.file);
     }
     const group=files.slice(offset,offset+8);
     if (!group.length) { this.error="No matching files to review.";return; }
@@ -3654,8 +3747,33 @@ export default class Markr extends View {
       }));
   }
 
+  findingView(t,n) {
+    const {items,loading}=this.findings;
+    const i=items.indexOf(n), off=!!this.edit || this.busy;
+    const at=this.linePosition(n.anchor);
+    const stale=!at && !this.loading;
+    const move=step=>c=>this.visitFinding(items[i+step].id,c);
+    return v_flex().min_h(0).max_h_1_2().px(14).py(10).gap(7).border_t(1).border_color(t.input).bg(t.surface)
+      .child(h_flex().items_center().gap(6).flex_wrap()
+        .child(label("Agent finding "+(i+1)+" of "+items.length,t.accent).font_semibold())
+        .child(meta(clean(n.path)+" / "+locationName(at || n.anchor),t).min_w(0).text_ellipsis_middle())
+        .child(gap()).child(meta(localDate(n.created),t)))
+      .child(v_flex().id("finding-"+n.id).min_h(0).overflow_y_scrollbar().gap(6)
+        .when(stale,el=>el.child(label(this.file?"Original line changed":"File outside this diff",t.ansi3))
+          .child(div().text_color(t.muted).child(n.anchor.quote)))
+        .child(div().text_color(t.foreground).child(n.body)))
+      .child(toolbar("finding-actions","Review finding").flex_wrap()
+        .child(button(t,"finding-prev","Previous",move(-1),{compact:true,glyph:"chevron-left",off:off || i===0}))
+        .child(button(t,"finding-next","Next",move(1),{compact:true,glyph:"chevron-right",off:off || i===items.length-1}))
+        .child(gap())
+        .child(button(t,"dismiss-finding","Dismiss",c=>this.loadFindings(c,n.id),
+          {compact:true,off:loading || off,tip:"Remove this finding from the local review"})));
+  }
+
   viewer(t) {
     const file = this.file, data = this.preview;
+    const findings=this.findings?.items || [];
+    const finding=findings.find(n=>n.id===this.thread);
     const notes = this.notes.filter(n => this.response ? n.response===this.response.id : n.path === file?.path);
     const plan = this.tree.plan;
     const md = !this.response && file && markdown(file.path) && (!plan || this.tree.checkpoint);
@@ -3671,8 +3789,9 @@ export default class Markr extends View {
     return v_flex().flex_1().min_w(0).min_h(0).h_full()
       .when(!file, el => el.child(v_flex().flex_1().min_w(0).justify_center().items_center().p(16).gap(12)
         .child(icon(hasFiles?"files":"circle-check",24).text_color(t.muted))
-        .child(heading(hasFiles ? "Choose a file to review" : "No changes to review"))
-        .when(!!hasFiles,box=>box.child(h_flex().flex_wrap().justify_center().gap(12)
+        .child(heading(this.findings ? finding ? "File unavailable" : "Choose an agent finding" :
+          hasFiles ? "Choose a file to review" : "No changes to review"))
+        .when(!!hasFiles && !this.findings,box=>box.child(h_flex().flex_wrap().justify_center().gap(12)
           .children([["files","Find file"],["next","Next"],["prev","Previous"]].filter(([id])=>this.shortcut(id))
             .map(([id,name])=>h_flex().items_center().gap(6)
               .child(keycap(this.shortcut(id),t))
@@ -3707,7 +3826,8 @@ export default class Markr extends View {
         .when(!!this.findOpen,box=>box.child(this.findBar(t)))
         .child(v_flex().id("preview-area").flex_1().min_w(0).min_h(0).overflow_hidden()
           .child(this.loading && !data ? (this.showLoading?hint(t,"Opening "+clean(title)+"..."):gap()) :
-            this.images ? this.imageView(t) : this.markdown ? this.document(t, notes) : this.diff(t, notes)))
+            this.images ? this.imageView(t) : this.markdown ? this.document(t, notes) :
+              this.diff(t,notes.concat(findings.filter(n=>n.path===file.path)))))
         .when(!!thread && (!this.edit || this.edit.replyTo===thread.id), box => box.child(this.threadView(t, thread)))
         .when(!this.edit, box => box.child(toolbar("file-actions","File actions").min_h(36).px(8).py(4).border_t(1).border_color(t.border).bg(t.chrome)
           .when(!!this.selection, bar => bar
@@ -3721,6 +3841,7 @@ export default class Markr extends View {
           .when(count > 0, bar => bar.child(button(t, "notes", count + " open", () => {
             this.openThread(open[(open.indexOf(thread) + 1) % count].id);
           },{compact:true,small:true,glyph:"chevron-right",tip:"Show next thread in this file"}))))))
+      .when(!!finding && !this.edit,el=>el.child(this.findingView(t,finding)))
       .when(!!this.edit && (!thread || !this.edit.replyTo), el => el.child(this.composer(t)));
   }
 
@@ -3936,6 +4057,7 @@ export default class Markr extends View {
   selectOption(t,id,name,values,value,change,width=180) {
     const active=Math.max(0,values.findIndex(([key])=>key===value));
     const open=this.openMenu===id;
+    const track=id==="file-role" || open;
     const toggle=(show,cx)=>{
       if (!show && this.openMenu!==id) return;
       this.openMenu=show?id:null;
@@ -3948,6 +4070,7 @@ export default class Markr extends View {
       if (key!==value) change(key,cx);
     };
     const trigger=h_flex().id(id+"-trigger").h(controlHeight()).w(width).px(9).gap(6).items_center()
+      .when(track,el=>el.track_focus(this.triggerFocus))
       .border_1().border_color(open?t.accent:t.input).rounded(5).bg(t.raised).cursor_pointer()
       .hover(s=>s.bg(t.hover)).on_click((_,cx)=>toggle(!open,cx))
       .child(label(values[active][1],t.foreground).flex_1().min_w(0))
@@ -3969,7 +4092,7 @@ export default class Markr extends View {
         .on_click((_,cx)=>pick(key,cx)).child(label(text,t.foreground).flex_1())
         .when(i===active,el=>el.child(icon("check",14).text_color(t.accent))))));
     return Select.new(id).accessibility_label(name).open(open)
-      .when(open,e=>e.track_focus(this.triggerFocus)).content_focus_handle(this.menuFocus)
+      .when(track,e=>e.track_focus(this.triggerFocus)).content_focus_handle(this.menuFocus)
       .on_open_change(toggle).child(popup);
   }
 
