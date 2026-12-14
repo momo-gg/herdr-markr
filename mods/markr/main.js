@@ -110,6 +110,32 @@ const dock = root => {
       && c.content?.props?.role === "panel")) return stack;
 };
 
+function toggleReview(stack = dock(layout())) {
+  if (stack) run("layout.select", {stack:stack.id, child:stack.active==="review" ? "main" : "review"});
+  else run("mod.open", {name:"markr"});
+}
+
+// Herdr only delivers mod commands to visible copies. The button must stay
+// outside the review stack so it can receive the shortcut in both directions.
+function hasToggle(root) {
+  if (!root || root.hidden || root.id==="review-body") return false;
+  if (root.content?.mod==="markr" && root.content.props?.role==="toggle") return true;
+  return root.children?.some(child=>(root.type!=="stack" || child.id===root.active) && hasToggle(child));
+}
+
+function editToggleOverrides(text,prior,next) {
+  const data=JSON.parse(text);
+  const name=typeof shared==="function" && shared("layout");
+  const root=name && layout();
+  const active=dock(root) && hasToggle(root) ? "layout:"+name : null;
+  // Keep the global mod.open fallback. Move only matching Markr overrides,
+  // including when the shortcut is changed from a different layout.
+  const paired=Object.keys(data).filter(s=>s.startsWith("layout:") && prior && data[s][prior]==="markr.toggle");
+  for (const section of paired) text=editHostKey(text,section,prior,next,"markr.toggle");
+  if (next && active && !paired.includes(active)) text=editHostKey(text,active,"",next,"markr.toggle");
+  return text;
+}
+
 function button(t, id, text, action, options = {}) {
   const { active, primary, off, tip, glyph, compact, small } = options;
   const size=small?sizes().meta:sizes().ui;
@@ -314,7 +340,7 @@ export default class Markr extends View {
         cx.timer.after(1,()=>{if (this.popup===Markr.popup) this.comment.focus();});
       } else if (p.role === "selection-tip" && Markr.tip?.token === p.token) {
         this.tip = Markr.tip;
-        this.listenForAnnotation(cx);
+        this.listenForCommands(cx);
       } else {
         this.redirect = true;
         cx.timer.after(1,()=>closeOverlay(this.overlay));
@@ -325,13 +351,13 @@ export default class Markr extends View {
       this.redirect = true;
       cx.timer.after(1, () => {
         const stack=dock(layout());
-        if (stack) run("layout.select", { stack: "review-body", child: stack.active==="review" ? "main" : "review" });
+        if (stack) toggleReview(stack);
         closeOverlay(p.overlay);
       });
       return;
     }
     if (this.toggle) {
-      this.listenForAnnotation(cx);
+      this.listenForCommands(cx);
       return;
     }
     this.trees = [];
@@ -521,7 +547,7 @@ export default class Markr extends View {
         const found={};
         for (const [id,{section,action}] of Object.entries(hostShortcuts)) {
           const matches=Object.entries(data[section] || {}).filter(([,v])=>v===action ||
-            (id==="toggle" && v?.command==="mod.open" && v.args?.name==="markr"));
+            (id==="toggle" && (v==="markr.toggle" || (v?.command==="mod.open" && v.args?.name==="markr"))));
           found[id]=matches.length>1 ? null : matches[0]?.[0] || "";
         }
         this.hostKeys={...found,text,used:Object.values(data).flatMap(s=>Object.keys(s).map(keys=>({keys})))};
@@ -567,6 +593,7 @@ export default class Markr extends View {
     let formatted;
     try {
       formatted=editHostKey(snapshot.text,section,snapshot[r.id],r.key,action);
+      if (r.id==="toggle") formatted=editToggleOverrides(formatted,snapshot.toggle,r.key);
       JSON.parse(formatted);
     } catch {
       r.error="Cannot safely edit this shortcut. Check keys.json for duplicate bindings.";
@@ -1081,11 +1108,16 @@ export default class Markr extends View {
     if (this.popup && this.popup === Markr.popup) Markr.popup = null;
   }
 
-  listenForAnnotation(cx) {
+  listenForCommands(cx) {
     if (checking() || typeof nextCommand !== "function") return;
     cx.spawn(async c=>{
       for (;;) {
-        if (await nextCommand() === "annotate") this.annotate(c);
+        const name = await nextCommand();
+        if (name==="annotate") this.annotate(c);
+        else if (name==="toggle" && this.toggle) {
+          this.dismissTip();
+          toggleReview();
+        }
       }
     });
   }
@@ -4122,8 +4154,7 @@ export default class Markr extends View {
         })
         .when(!checking() && !open,el=>this.watchSelection(el))
         .child(h_flex().w_full().h_full().max_h(35).items_center().justify_center()
-        .child(button(t, "review-tab", iconOnly ? "" : "Markr", () => stack ? run("layout.select",
-          { stack: "review-body", child: open ? "main" : "review" }) : run("mod.open", {name:"markr"}),
+        .child(button(t, "review-tab", iconOnly ? "" : "Markr", () => toggleReview(),
           { active: open, glyph: "git-compare", tip: open ? "Close Markr and return to terminals" : "Open Markr to review changes and plans" })
           .max_h_full().max_w_full().overflow_hidden()));
     }

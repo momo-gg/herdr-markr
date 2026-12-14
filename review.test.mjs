@@ -3360,6 +3360,49 @@ test("Herdr shortcuts need explicit save, preserve other keys and refuse stale w
   assert.equal(content,original+" ");
 });
 
+test("markr.toggle switches the dock directly in both directions without an overlay",async()=>{
+  const stack={id:"review-body",type:"stack",active:"main",children:[{id:"main"},
+    {id:"review",content:{mod:"markr",props:{role:"panel"}}}]};
+  const button={mod:"markr",props:{role:"toggle"}};
+  const root={children:[{id:"review-toggle",content:button},stack]};
+  let send;
+  const actions=[];
+  const {open,cx}=await panelFixture({props:()=>button.props,layout:()=>root,
+    nextCommand:()=>new Promise(resolve=>{send=resolve;}),
+    run:(name,args)=>actions.push([name,args.stack,args.child])});
+  cx.timer.after=()=>assert.fail("the toggle must not defer a redirect");
+  open();
+  send("toggle");
+  await new Promise(setImmediate);
+  assert.deepEqual(actions,[["layout.select","review-body","review"]]);
+  stack.active="review";
+  send("toggle");
+  await new Promise(setImmediate);
+  assert.deepEqual(actions,[["layout.select","review-body","review"],["layout.select","review-body","main"]]);
+});
+
+test("the recorder pairs a dock shortcut with a global fallback, then rebinds and clears both",async()=>{
+  const root={children:[{id:"review-toggle",content:{mod:"markr",props:{role:"toggle"}}},
+    {id:"review-body",type:"stack",active:"review",children:[{id:"main"},
+      {id:"review",content:{mod:"markr",props:{role:"panel"}}}]}]};
+  let text='{"global":{"cmd-r":"mod.open:markr"},"layout:desk":{"cmd-w":"tab.close"}}';
+  const {open,cx,settle}=await panelFixture({window:()=>({platform:"macos"}),
+    layout:()=>root,shared:k=>k==="layout"?"desk":null,
+    readTextFile:async()=>text,writeTextFile:async (_,v)=>{text=v;}});
+  cx.focus_handle=()=>({focus(){}});
+  const p=open();
+  p.openShortcuts(cx);
+  await settle();
+  for (const key of ["cmd-shift-r","cmd-alt-r",""]) {
+    p.startRecording("toggle",key);
+    p.saveRecording(cx);
+    await settle();
+    assert.deepEqual(JSON.parse(text),{global:key?{[key]:"mod.open:markr"}:{},
+      "layout:desk":{"cmd-w":"tab.close",...key?{[key]:"markr.toggle"}:{}}});
+    assert.equal(p.hostKeys.toggle,key);
+  }
+});
+
 test("opening Markr from Herdr toggles a matching review stack in both directions",async()=>{
   let active="main";
   const selected=[],closed=[];
