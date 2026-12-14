@@ -1,0 +1,3187 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { test } from "node:test";
+import { mkdtempSync, realpathSync, writeFileSync, mkdirSync, symlinkSync, statSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const script = fileURLToPath(new URL("./mods/markr/review.py", import.meta.url));
+function read(input) {
+  return JSON.parse(execFileSync("python3", ["-I", "-B", script, JSON.stringify(input)], { encoding: "utf8" }));
+}
+const scan = (folders, bases = []) => read({ action: "scan", folders, bases }).trees;
+const show = (tree, path) => read({ action: "preview", ...tree, file: tree.files.find(f => f.path === path) });
+
+function fixture(t) {
+  const parent = realpathSync(mkdtempSync(join(tmpdir(), "markr-")));
+  t.after(() => rmSync(parent, { recursive: true }));
+  const root = join(parent, "checkout");
+  mkdirSync(root);
+  const git = (...args) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c",
+    "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args],
+    { cwd: root, env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+  git("init", "--quiet", "-b", "main");
+  const write = (name, value) => writeFileSync(join(root, name), value);
+  return { root, parent, git, write };
+}
+
+test("multiple worktrees, merge base, index, working files, renames, untracked plans", t => {
+  const { root, parent, write, git } = fixture(t);
+  write("plan.md", "# Plan\n\nFirst.\n");
+  write("renamed.txt", "before\n");
+  write("deleted.md", "old\n");
+  write("file[1].js", "a\n");
+  write("file1.js", "keep\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("switch", "-qc", "feature");
+  git("mv", "renamed.txt", "two words.txt");
+  git("rm", "-q", "deleted.md");
+  git("commit", "-qm", "feature");
+  const other = join(parent, "other");
+  git("worktree", "add", "-q", other, "main");
+  write("plan.md", "# Plan\n\nIntermediate.\n");
+  git("add", "plan.md");
+  write("plan.md", "# Plan\n\nFinal.\n");
+  write("file[1].js", "b\n");
+  write("file1.js", "different\n");
+  write("new\nplan.md", "line one\nline two");
+  write("image", Buffer.from([0, 1, 2]));
+  symlinkSync("plan.md", join(root, "link.md"));
+  mkdirSync(join(root, "sub"));
+  const index = join(root, ".git", "index");
+  const before = statSync(index).mtimeMs;
+  const [a, b] = scan([root, join(root, "sub"), other, parent]);
+  assert.equal(a.error, undefined);
+  assert.equal(a.base, "main");
+  assert.equal(a.folders.length, 2);
+  assert.equal(b.files.length, 0);
+  assert.equal(a.files.find(x => x.path === "two words.txt").status, "R");
+  assert.equal(a.files.find(x => x.path === "new\nplan.md").add, 2);
+  assert.equal(a.files.find(x => x.path === "image").add, null);
+  assert.equal(show(a, "deleted.md").text, "old\n");
+  assert.equal(show(a, "new\nplan.md").text, "line one\nline two");
+  assert.match(show(a, "link.md").error, /links/);
+  assert.match(show(a, "plan.md").patch, /\+Final/);
+  assert.doesNotMatch(show(a, "file[1].js").patch, /different/);
+  assert.equal(statSync(index).mtimeMs, before);
+  const [head] = scan([root], [{ root: a.root, branch: a.branch, base: "HEAD" }]);
+  assert.equal(head.files.some(x => x.status === "D"), false);
+  assert.match(scan([root], [{ root: a.root, branch: a.branch, base: "--stat" }])[0].error, /branch/);
+});
+
+test("Git ignores apply by default; opt-in lists ignored paths without changing the branch or snapshots",t=>{
+  const {root,write,git,call}=snapshots(t);
+  mkdirSync(join(root,"sub"));
+  write("tracked.tmp","before\n");
+  write("sub/.gitignore","*.log\n!keep.log\n");
+  git("add",".");
+  git("commit","-qm","fixture");
+  write(".gitignore","*.tmp\n.env*\nbuild/\n");
+  write("tracked.tmp","after\n");
+  write("not tracked.tmp","draft\n");
+  write("sub/debug.log","debug\n");
+  write("sub/keep.log","keep\n");
+  mkdirSync(join(root,"build"));
+  write("build/notes.md","generated\n");
+  write(".env.example","synthetic fixture\n");
+  symlinkSync("sub/keep.log",join(root,"link.tmp"));
+  const [tree]=scan([root]);
+  assert.deepEqual(tree.files.map(f=>f.path),[".gitignore","sub/keep.log","tracked.tmp"]);
+  const {ignored,partial}=call({...tree,action:"ignored"});
+  assert.equal(partial,false);
+  assert.deepEqual(ignored.map(f=>f.path),["build/notes.md","not tracked.tmp","sub/debug.log"]);
+  assert.ok(ignored.every(f=>f.status==="!" && f.untracked && f.add==null));
+  assert.equal(call({...tree,action:"preview",file:ignored[0]}).text,"generated\n");
+  const {id}=call({...tree,action:"snapshot"});
+  write("not tracked.tmp","changed\n");
+  assert.equal(call({...tree,action:"compare",checkpoint:id}).files.length,0);
+});
+
+test("find the closest Git ancestor, even for a missing working folder, without scanning children", t => {
+  const { root, parent } = fixture(t);
+  const child = join(root, "docs");
+  mkdirSync(child);
+  execFileSync("git", ["init","-q","-b","main",child]);
+  const missing = join(child, "old", "session");
+  assert.deepEqual(scan([parent]), []);
+  const found = scan([missing, child, root]);
+  assert.equal(found.length, 2);
+  assert.deepEqual(found[0].folders, [missing, child]);
+  assert.ok(found[0].root.endsWith("/checkout/docs"));
+  assert.deepEqual(found[1].folders, [root]);
+});
+
+test("Space and active tab names suggest only Git roots directly below a project folder", t => {
+  const { parent } = fixture(t);
+  const init = path => execFileSync("git", ["init","-q","-b","main",join(parent,path)]);
+  init("paper-trail-app");
+  init("papertrail-api");
+  init("papertrails");
+  init("archive/papertrail");
+  init("not-current");
+  mkdirSync(join(parent,"PaperTrail"));
+  symlinkSync("paper-trail-app", join(parent,"papertrail-link"));
+  const c = spaceContext({id:"s1", name:"PaperTrail", named:true, folder:parent,
+    tabs:[{id:"t",active:true,named:true,name:"Check out"},{id:"x",named:true,name:"not current"}]}, null, [], [], []);
+  const result = read({action:"scan",folders:c.folders, bases:[], names:c.names});
+  assert.deepEqual(result.trees, []);
+  assert.deepEqual(result.suggestions?.map(s => s.root.split("/").pop()),
+    ["checkout","paper-trail-app","papertrail-api"]);
+  assert.ok(result.suggestions.every(s => s.count === 1 && !s.files));
+  assert.deepEqual(read({action:"scan", folders:[parent], names:[], bases:[]}).suggestions, []);
+});
+
+test("a confirmed repo lists nested linked worktrees but reads changes only on selection", t => {
+  const {root, parent, git, write} = fixture(t);
+  write("plan.md","first\n");
+  git("add", ".");
+  git("commit","-qm","initial");
+  const other = join(root, ".worktrees", "draft one");
+  git("worktree","add","-q","-b","draft",other);
+  writeFileSync(join(other, "plan.md"),"second\n");
+  const request = {action:"scan", folders:[parent], names:["Checkout"], bases:[], pinned:[root]};
+  const first = read(request);
+  assert.equal(first.repositories?.length, 1);
+  assert.deepEqual(first.suggestions, []);
+  const [repo] = first.repositories;
+  assert.deepEqual(repo.worktrees.map(w=>w.branch), ["main","draft"]);
+  assert.deepEqual(first.trees.map(w=>w.branch), ["main"]);
+  const selected = repo.worktrees[1].root;
+  const second = read({...request, selected});
+  assert.deepEqual(second.trees.map(w=>w.branch), ["draft"]);
+  assert.equal(second.trees[0].files[0].path, "plan.md");
+  assert.equal(second.trees[0].files[0].add, 1);
+  const detected = read({...request, folders:[other, parent]});
+  assert.equal(detected.repositories.length, 1);
+  assert.deepEqual(detected.trees.map(w=>w.branch), ["draft"]);
+  assert.deepEqual(read({...request, pinned:[],selected}).trees, []);
+});
+
+test("remember a linked folder as its main repository, never its parent after removal", t => {
+  const {root, parent, git, write} = fixture(t);
+  write("plan.md","init\n");
+  git("add", ".");
+  git("commit","-qm","initial");
+  const sibling = join(parent, "companion");
+  execFileSync("git", ["init","-q","-b","main",sibling]);
+  const child = join(root,"child");
+  git("worktree","add","-q","--detach",child);
+  mkdirSync(join(child,"docs"));
+  assert.deepEqual(read({action:"resolve", path:join(child,"docs")}), {root, selected:child});
+  const request = {action:"scan", folders:[parent], names:["Companion"], bases:[], pinned:[root,sibling,root]};
+  const result = read({...request,selected:child});
+  assert.deepEqual(result.repositories.map(r=>r.root), [root,sibling]);
+  assert.match(result.trees[0].branch,/^detached@/);
+  assert.deepEqual(result.suggestions, []);
+  git("worktree","remove",child);
+  mkdirSync(child);
+  const stale = read({...request,pinned:[child,sibling],selected:child});
+  assert.deepEqual(stale.missing, [child]);
+  assert.deepEqual(stale.trees.map(w=>w.root), [sibling]);
+  assert.ok(read({action:"resolve",path:child,exact:true}).error);
+  assert.ok(read({action:"resolve",path:parent}).error);
+});
+
+test("agent worktree exemption is limited to registered checkouts, not agent state or private files", t => {
+  const {root, parent, git, write} = fixture(t);
+  write("plan.md","init\n");
+  git("add", ".");
+  git("commit","-qm","initial");
+  const child = join(root,".claude","worktrees","idea");
+  git("worktree","add","-q","-b","idea",child);
+  writeFileSync(join(child,"plan.md"),"updated\n");
+  const req = {action:"scan",folders:[parent],bases:[],pinned:[root],selected:child};
+  const result = read(req);
+  assert.deepEqual(result.repositories[0].worktrees.map(w=>w.root),[root,child]);
+  assert.equal(result.trees[0].root,child);
+  assert.equal(show(result.trees[0],"plan.md").text,"updated\n");
+  assert.deepEqual(read({action:"resolve",path:child}), {root,selected:child});
+  for (const path of [".claude/private.md",".env",".codex/state.md","secrets.json",".ssh/test.md"]) {
+    assert.ok(read({action:"preview",root:child,file:{path,old:path},plan:true}).error);
+  }
+  const fake = join(root,".claude","worktrees","not-linked");
+  execFileSync("git", ["init","-q","-b","main",fake]);
+  assert.ok(read({action:"resolve",path:fake}).error);
+  assert.deepEqual(scan([fake]),[]);
+  assert.deepEqual(read({...req,pinned:[]}).trees,[]);
+});
+
+test("file dates use local birth and edit times, with missing paths left unknown", t => {
+  const {root, git, write} = fixture(t);
+  write("gone.md","old\n");
+  git("add", ".");
+  git("commit","-qm","init");
+  git("rm","-q","gone.md");
+  write("new.md","new\n");
+  const [gone, file] = scan([root])[0].files;
+  const stat = statSync(join(root, "new.md"));
+  assert.equal(file.updated,Math.trunc(stat.mtimeMs));
+  assert.equal(file.created,process.platform === "darwin" ? Math.trunc(stat.birthtimeMs) : null);
+  assert.equal(gone.updated,null);
+  assert.equal(gone.created,null);
+});
+
+test("file browser groups folders, reveals search matches, filters status and sorts unknown values last", async () => {
+  const { browseFiles } = await import("./mods/markr/model.js");
+  const files = [
+    {path:"src/lib/a.ts", status:"M", add:1, delete:4, updated:90, created:10},
+    {path:"src/b.ts",status:"A",add:8,delete:0,updated:70,created:70},
+    {path:"test/c.ts",status:"D",add:0,delete:1},
+    {path:"test/b.ts",old:"old/alias.ts",status:"R",add:0,delete:0,updated:50,created:20},
+    {path:"icon.png",status:"M",binary:true}
+  ];
+  const paths = opts => browseFiles(files,opts).rows.map(r=>r.path);
+  assert.deepEqual(paths({}),["src","src/lib","src/lib/a.ts","src/b.ts","test","test/b.ts","test/c.ts","icon.png"]);
+  const closed = new Set(["src","test","src/lib"]);
+  assert.deepEqual(paths({closed}),["src","test","icon.png"]);
+  assert.deepEqual(paths({closed,query:"LiB/A"}),["src","src/lib","src/lib/a.ts"]);
+  assert.deepEqual(paths({query:"alias",status:"R"}),["test","test/b.ts"]);
+  assert.deepEqual(paths({status:"D"}),["test","test/c.ts"]);
+  assert.deepEqual(paths({flat:true,sort:"lines"}),["src/b.ts","src/lib/a.ts","test/c.ts","test/b.ts","icon.png"]);
+  assert.deepEqual(paths({flat:true,sort:"updated",reverse:true}).slice(0,3),["test/b.ts","src/b.ts","src/lib/a.ts"]);
+  assert.deepEqual(paths({sort:"created",flat:true}).slice(0,3),["src/b.ts","test/b.ts","src/lib/a.ts"]);
+  assert.equal(browseFiles(files,{status:"M"}).count,2);
+  assert.deepEqual(paths({status:"M",query:"z"}),[]);
+});
+
+async function panelFixture(overrides = {}) {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const model = await import("./mods/markr/model.js");
+  const source = readFileSync(new URL("./mods/markr/main.js",import.meta.url),"utf8");
+  const stored = new Map(), pending = [], requests = [];
+  const input = () => {
+    let value = "";
+    const events={};
+    return {on:(name,fn)=>events[name]=fn,emit:(name,event,cx)=>events[name]?.(event,cx),
+      value:()=>value,set_value:v=>value=v,blur(){},focus(){}};
+  };
+  const host = { ...model, View:class {}, checking:()=>false, props:()=>null,
+    InputState:{new:input}, TextareaState:{new:input},
+    Select:{new:()=>overrides.div()},Popup:{new:()=>overrides.div()},
+    VirtualListScrollHandle:{new:()=>({scroll_to_item(){}})},
+    localStorage:{getItem:k=>stored.get(k),setItem:(k,v)=>stored.set(k,v),removeItem:k=>stored.delete(k)},
+    window:()=>({active:false,visible:true}), appHome:()=>"/sample",
+    exec:async (_,args)=>{
+      const req = JSON.parse(args.at(-1));
+      requests.push(req);
+      return {code:0,stdout:JSON.stringify(read(req))};
+    }, ...overrides
+  };
+  const Panel = runInNewContext(source.slice(source.indexOf("const node =")).replace("export default class", "class") + "\nMarkr",host);
+  const cx = {notify(){},timer:{every(){},after(){}},spawn:fn=>pending.push(fn(cx))};
+  const settle = async () => { while (pending.length) await pending.shift(); };
+  const open = () => {
+    const p = new Panel();
+    p.init({},cx);
+    return p;
+  };
+  return {open, cx, settle, requests, stored};
+}
+
+test("browser combines tree, list, status and search without changing review totals", async () => {
+  const ui = await panelFixture();
+  const open = () => {
+    const p = ui.open();
+    p.tree = {root:"/test",files:[{path:"a/b",status:"A"},{path:"a/c",status:"M"}]};
+    return p;
+  };
+  const p = open();
+  assert.equal(p.browser().rows.length,3);
+  assert.equal(p.browser(),p.browser());
+  p.fileOptions({collapsed:true});
+  assert.equal(p.browser().rows.length,1);
+  assert.equal(open().browser().rows.length,1);
+  p.fileOptions({query:"b",status:"A"});
+  assert.equal(p.browser().rows.length,2);
+  p.fileOptions({flat:true});
+  assert.deepEqual(p.browser().rows.map(r=>r.path),["a/b"]);
+  assert.equal(open().browser().count,2);
+  assert.equal(p.tree.files.length,2);
+});
+
+test("ignored paths load only on request, persist as an option and never leak between views",async()=>{
+  const requests=[];
+  const {open,cx,settle}=await panelFixture({exec:async (_,args)=>{
+    const req=JSON.parse(args.at(-1));
+    requests.push(req);
+    return {code:0,stdout:JSON.stringify({ignored:["local.tmp","tracked.tmp"].map(path=>
+      ({path,old:path,status:"!",untracked:true,stamp:["!",0]}))})};
+  }});
+  const p=open(),tree={branch:"main",root:"/repo",files:[{path:"tracked.tmp",status:"M"}]};
+  p.selectTree(tree,cx);
+  assert.equal(requests.length,0);
+  p.fileOptions({showIgnored:true});
+  p.loadIgnored(cx);
+  assert.equal(p.browser().count,1);
+  await settle();
+  assert.equal(open().filter.showIgnored,true);
+  assert.equal(p.browser().count,2);
+  assert.equal(tree.files.length,1);
+  p.fileOptions({progress:"todo"});
+  assert.equal(p.browser().count,1);
+  p.fileOptions({progress:null});
+  p.tool="files";
+  p.picker.set_value("local");
+  assert.equal(p.choices()[0].file.status,"!");
+  p.fileOptions({status:"!",query:"local"});
+  assert.equal(p.browser().count,1);
+  p.fileOptions({patterns:"*.tmp"});
+  assert.equal(p.browser().count,0);
+  p.fileOptions({showHidden:true});
+  assert.equal(p.browser().count,1);
+  p.file=p.choices()[0].file;
+  p.loadIgnored(cx);
+  p.fileOptions({showIgnored:false});
+  p.loadIgnored(cx);
+  await settle();
+  assert.equal(p.file,null);
+  assert.equal(p.filter.status,null);
+  assert.equal(p.choices().length,0);
+  assert.equal(open().filter.showIgnored,false);
+  p.fileOptions({showIgnored:true});
+  p.selectTree(tree,cx);
+  p.selectTree({...tree,kind:"feedback"},cx);
+  await settle();
+  assert.equal(p.ignored,null);
+  assert.equal(requests.length,3);
+  assert.ok(requests.every(r=>r.action==="ignored"));
+});
+
+test("worktrees report creation and commit times without walking files for size", t => {
+  const {root, git, write} = fixture(t);
+  write("demo.md","one\n");
+  git("add", ".");
+  git("commit","-qm","init");
+  const child = join(root,"draft");
+  git("worktree","add","-q","--detach",child);
+  const old = Number(git("show","-s","--format=%ct","HEAD")) * 1000;
+  const {repositories:[repo]} = read({action:"scan",folders:[root],bases:[],changed:[]});
+  for (const w of repo.worktrees) {
+    assert.equal(w.updated,old);
+    assert.equal(w.created,process.platform === "darwin" ? Math.trunc(statSync(w.root).birthtimeMs) : null);
+    assert.equal(w.bytes,undefined);
+    assert.equal(w.modified,undefined);
+  }
+  assert.equal(repo.worktrees.length,2);
+});
+
+test("on-demand measurement skips sibling worktrees, private paths and symlink targets", t => {
+  const {root, parent, git, write} = fixture(t);
+  write("demo.md","one\n");
+  git("add", ".");
+  git("commit","-qm","init");
+  const child = join(root,"draft");
+  git("worktree","add","-q","--detach",child);
+  const measure = path => read({action:"measure",root:path});
+  const data = "a".repeat(8192);
+  mkdirSync(join(root,"docs"));
+  write("docs/file",data);
+  const first = measure(root);
+  assert.ok(first.bytes >= statSync(join(root,"docs/file")).blocks * 512);
+  assert.equal(first.modified, Math.trunc(statSync(join(root,"docs/file")).mtimeMs));
+  assert.equal(first.partial,false);
+  writeFileSync(join(child,"big"),data.repeat(8));
+  mkdirSync(join(root,".ssh"));
+  write(".ssh/ignored",data.repeat(8));
+  symlinkSync(join(root,".ssh"),join(root,"link"));
+  const next = measure(root);
+  assert.equal(next.modified,first.modified);
+  assert.ok(next.bytes < first.bytes + data.length);
+  assert.ok(measure(child).bytes > first.bytes);
+  assert.ok(measure(parent).error);
+});
+
+test("worktree table measures only on request, reuses sizes and sorts unknown values last", async () => {
+  const calls = [];
+  const {open,cx,settle} = await panelFixture({exec:async (_,args)=>{
+    const req = JSON.parse(args.at(-1));
+    calls.push(req.root);
+    return {code:0,stdout:JSON.stringify({bytes:req.root === "/a" ? 5 : 20,modified:20})};
+  }});
+  const p = open();
+  p.mode = "worktrees";
+  const rows = [{root:"/a",branch:"a",updated:10},{root:"/b",branch:"b",updated:20}];
+  const order = () => Array.from(p.tableRows(rows),w=>w.root);
+  p.tableSort = {field:"updated",descending:true};
+  assert.deepEqual(order(),["/b","/a"]);
+  assert.deepEqual(calls,[]);
+  p.measure(cx,rows);
+  await settle();
+  p.measure(cx,rows);
+  await settle();
+  assert.deepEqual(calls,["/a","/b"]);
+  rows.push({root:"/c",branch:"c"});
+  p.tableSort = {field:"bytes",descending:true};
+  assert.deepEqual(order(),["/b","/a","/c"]);
+  p.tableSort.descending = false;
+  assert.deepEqual(order(),["/a","/b","/c"]);
+  p.measure(cx,rows,true);
+  p.mode = null;
+  await settle();
+  assert.equal(calls.length,3);
+});
+
+test("Space switching restores the selected checkout, Markdown mode and private draft only in its original branch", async () => {
+  const space = {id:"a",active:true,folder:"/sample",tabs:[]};
+  const hosts = {spaces:()=>[space],agents:()=>[],focused:()=>null,terminals:()=>[],panes:()=>[],
+    theme:()=>({surface:"#000",foreground:"#eee",muted:"#ccc",raised:"#111",accent:"#def"})};
+  let branch = "topic", v = 1;
+  const {open,cx,settle,stored} = await panelFixture({...hosts,exec:async (_,args)=>{
+    const req = JSON.parse(args.at(-1));
+    if (req.action === "preview") return {code:0,stdout:JSON.stringify({text:"Plan text"})};
+    const tree = {root:"/sample",branch:"main",folders:["/sample"],files:[]};
+    const linked = {root:"/linked",branch,folders:[],files:[{path:"plan.md",stamp:[branch,v]}]};
+    const trees = req.selected === "/linked" ? [tree,linked] : [tree];
+    return {code:0,stdout:JSON.stringify({trees,repositories:[],missing:[],suggestions:[]})};
+  }});
+  const p = open();
+  async function visit(id) {
+    space.id = id;
+    p.switchView(spaceContext(space,null,[],[],[]),cx);
+    await settle();
+    assert.equal(p.error,null);
+  }
+  await visit("a");
+  p.scan(cx,true,false,"/linked");
+  await settle();
+  p.open(p.tree.files[0],cx,true);
+  await settle();
+  p.compose(fileNote(),cx);
+  p.comment.set_value("do not send");
+  await visit("b");
+  assert.equal(p.file,null);
+  assert.ok(!p.edit);
+  await visit("a");
+  assert.equal(p.tree.root,"/linked");
+  assert.equal(p.file.path,"plan.md");
+  assert.equal(p.markdown,true);
+  assert.equal(p.edit.path,"plan.md");
+  assert.equal(p.comment.value(),"do not send");
+  assert.equal(p.outgoing().length,0);
+  assert.equal(stored.size,1);
+  assert.ok(stored.has("draft:"+p.scope));
+  await visit("b");
+  branch = "different";
+  await visit("a");
+  assert.ok(!p.edit);
+  assert.equal(p.file,null);
+  await visit("b");
+  branch = "topic";
+  v++;
+  await visit("a");
+  assert.equal(p.edit.path,"plan.md");
+  assert.equal(p.draftChanged,true);
+  assert.equal(p.comment.value(),"do not send");
+  p.finish(false,cx);
+  assert.equal(stored.has("draft:"+p.scope),false);
+  await visit("b");
+  await visit("a");
+  assert.ok(!p.edit);
+  assert.equal(p.file.path,"plan.md");
+});
+
+test("live previews survive unrelated edits and replace the active file in place", async () => {
+  let calls=0, jumps=0;
+  const {open,cx,settle}=await panelFixture({exec:async()=>({code:0,stdout:JSON.stringify({patch:"@@ -1 +1 @@\n-old\n+new "+(++calls)})})});
+  const p=open(), a={path:"a.js",stamp:["M",1]}, b={path:"src/b.js",stamp:["M",2]};
+  const tree={root:"/sample",branch:"draft",head:"1",fork:"a",files:[a,b]};
+  p.selectTree(tree,cx);
+  p.scroll.scroll_to_item=()=>jumps++;
+  for(const f of [a,b]) {p.open(f,cx);await settle();}
+  p.invalidate(tree.root,["/sample/src/other.js"]);
+  p.dirty.add(tree.root);
+  p.open(a,cx);
+  await settle();
+  assert.equal(calls,2);
+  assert.equal(p.rows.at(-1).text,"new 1");
+  p.invalidate(tree.root,["/sample/a.js"]);
+  p.dirty.clear();
+  const next={...a,stamp:["M",3]}, old=p.preview;
+  p.selectTree({...tree,files:[next,b]},cx,false);
+  assert.equal(p.preview,old);
+  assert.equal(p.loading,true);
+  await settle();
+  assert.equal(p.rows.at(-1).text,"new 3");
+  assert.equal(jumps,3);
+  p.open(b,cx);
+  await settle();
+  assert.equal(calls,3);
+  p.invalidate(tree.root,["/sample/src"]);
+  p.open(b,cx);
+  await settle();
+  assert.equal(calls,4);
+});
+
+test("stable non-text previews are reusable, read failures and invalidated changes retry",async()=>{
+  let calls=0;
+  const {open,cx,settle}=await panelFixture({exec:async(_,args)=>{
+    calls++;
+    const {file}=JSON.parse(args.at(-1));
+    return {code:0,stdout:JSON.stringify(file.path==="a.pdf" ? {error:"Binary file. No text preview."} : {error:"Read failed"})};
+  }});
+  const p=open(),a={path:"a.pdf",stamp:["M",1]},b={path:"b.md",stamp:["M",2]};
+  p.tree={root:"/sample",branch:"draft",head:"1",fork:"a",files:[a,b]};
+  for (const f of [a,b,a,b]) {p.open(f,cx);await settle();}
+  assert.equal(calls,3);
+  assert.equal(p.preview.error,"Read failed");
+  p.invalidate("/sample",["/sample/a.pdf"]);
+  p.open(a,cx);
+  await settle();
+  assert.equal(calls,4);
+  assert.match(p.preview.error,/Binary/);
+});
+
+test("unchanged previews reuse memory within a review, invalidation and base changes force reads", async () => {
+  let calls = 0;
+  const {open,cx,settle,stored} = await panelFixture({exec:async () => {
+    calls++;
+    return {code:0,stdout:JSON.stringify({patch:"@@ -1 +1 @@\n-old\n+new "+calls})};
+  }});
+  const p = open();
+  const a = {path:"a.js",stamp:["M",1]}, b = {path:"b.js",stamp:["M",2]};
+  p.scope = "a";
+  p.tree = {root:"/sample",branch:"draft",head:"1",fork:"a",files:[a,b]};
+  const visit = async f => { p.open(f,cx); await settle(); };
+  await visit(a);
+  await visit(b);
+  await visit(a);
+  assert.equal(calls,2);
+  assert.equal(p.rows.at(-1).text,"new 1");
+  await visit({...a,stamp:["M",3]});
+  assert.equal(calls,3);
+  p.tree.fork = "b";
+  await visit(a);
+  assert.equal(calls,4);
+  p.invalidate("/sample");
+  await visit(a);
+  assert.equal(calls,5);
+  p.scope = "other-space";
+  await visit(a);
+  assert.equal(calls,6);
+  assert.equal(stored.size,0);
+  for (let i=0;i<32;i++) await visit({...a,path:i+".js"});
+  await visit(a);
+  assert.equal(calls,39);
+});
+
+test("returning to a Space immediately shows only its cached worktrees while Git validates them", async () => {
+  const space = {id:"a",active:true,folder:"/sample",tabs:[]};
+  const hosts = {spaces:()=>[space],agents:()=>[],focused:()=>null,terminals:()=>[],panes:()=>[]};
+  let rev = "first";
+  const {open,cx,settle} = await panelFixture({...hosts,exec:async () => {
+    const root = "/" + space.id;
+    const tree = {root,branch:rev,files:[],folders:["/sample"]};
+    const repositories = [{root,worktrees:[{root,branch:rev}]}];
+    return {code:0,stdout:JSON.stringify({trees:[tree],repositories,missing:[],suggestions:[]})};
+  }});
+  const p = open();
+  function visit(id) {
+    space.id = id;
+    p.switchView(spaceContext(space,null,[],[],[]),cx);
+  }
+  visit("a");
+  await settle();
+  visit("b");
+  assert.deepEqual(Array.from(p.repositories),[]);
+  await settle();
+  rev = "second";
+  visit("a");
+  assert.equal(p.repositories[0]?.root,"/a");
+  assert.equal(p.repositories[0].worktrees[0].branch,"first");
+  assert.equal(p.busy,true);
+  assert.equal(p.file,null);
+  await settle();
+  assert.equal(p.repositories[0].worktrees[0].branch,"second");
+  visit("b");
+  await settle();
+  space.folder = "/different";
+  visit("a");
+  assert.equal(p.repositories.length,0);
+  await settle();
+});
+
+test("unborn branch and protected paths", t => {
+  const { root, git, write } = fixture(t);
+  write("staged.md", "draft");
+  git("add", "staged.md");
+  write("notes.md", "not staged");
+  const [a] = scan([root]);
+  assert.equal(a.error, undefined);
+  assert.equal(a.files.length, 2);
+  assert.equal(show(a, "staged.md").text, "draft");
+  for (const path of ["../private.md", ".env", ".ssh/file.md"]) {
+    assert.ok(read({action: "preview", root, file: { path, old: path }, plan: true}).error);
+  }
+});
+
+import { diffRows, feedback, fileNote, lineAnchor, locate, locateLines, markdownAnchor, scopeKey, spaceContext,
+  stamps, totals, watched } from "./mods/markr/model.js";
+
+test("standalone patches scope navigation and clicks to one file",async()=>{
+  const {open,cx}=await panelFixture();
+  for (const same of [true,false]) {
+    const p=open();
+    const patch=["first.js","second.js"].map((file,i)=>
+      "diff --git a/"+file+" b/"+file+"\n--- a/"+file+"\n+++ b/"+file+"\n@@ -1 +1 @@\n-before\n+"+(same?"same":"result"+i)+"\n").join("");
+    const rows=diffRows({patch,standalone:true});
+    const [first,second]=rows.flatMap((r,i)=>r.kind==="+"?[i]:[]);
+    let jumped;
+    const anchor=lineAnchor(rows,second);
+    const note={id:"target",path:"example.patch",anchor};
+    Object.assign(p,{rows,notes:[note],tree:{patch:true},file:{path:note.path},thread:note.id,jump:i=>jumped=i});
+    p.revealThread();
+    assert.equal(jumped,second);
+    assert.match(anchor.label,/second\.js/);
+    p.thread=null;
+    const active=[{a:p.linePosition(anchor),n:note}];
+    p.diffClick({left:first},false,cx,active);
+    assert.equal(p.thread,null);
+    assert.match(p.edit.anchor.label,/first\.js/);
+    p.finish(false,cx);
+    p.diffClick({left:second},false,cx,active);
+    assert.equal(p.thread,note.id);
+  }
+});
+
+test("standalone unified patches keep file sections and header-like hunk lines separate", () => {
+  const patch=[
+    "--- first.js\told", "+++ first.js\tnew", "@@ -1 +1 @@", "--- content", "+++ content",
+    "--- second.js\told", "+++ second.js\tnew", "@@ -1 +1 @@", "-before", "+after",
+    "--- removed.js", "+++ /dev/null", "@@ -4 +0,0 @@", "-gone", "",
+  ].join("\r\n");
+  const rows=diffRows({patch,standalone:true});
+  const changed=rows.flatMap((r,i)=>r.kind==="@"?[]:[i]);
+  assert.deepEqual(changed.map(i=>rows[i].text),["-- content","++ content","before","after","gone"]);
+  assert.deepEqual(changed.map(i=>rows[i].section),[1,1,2,2,3]);
+  assert.equal(lineAnchor(rows,changed[4]).label,'File 3 "removed.js" / old L4');
+  const moved=diffRows({patch:patch.replace("@@ -1 +1 @@\r\n-before","@@ -3 +3 @@\r\n-before"),standalone:true});
+  assert.equal(locateLines(moved,lineAnchor(rows,changed[3]))?.label,'File 2 "second.js" / new L3');
+});
+
+test("diff comments distinguish deletions and context across hunks", () => {
+  const rows = diffRows({patch: "--- a/x\n+++ b/x\n@@ -4,2 +4,3 @@\n-before\n+after\n+also\n end\n@@ -18 +19 @@\n-x\n+y\n"});
+  assert.equal(lineAnchor(rows, 1).label, "old L4");
+  assert.equal(lineAnchor(rows, 3, 2).label, "new L4-5");
+  assert.equal(lineAnchor(rows, 2, 4).quote, "after\nalso\nend");
+  assert.equal(lineAnchor(rows, 4, 6), null);
+  assert.equal(lineAnchor(rows, 1, 2), null);
+  assert.equal(lineAnchor(rows, 7).from, 19);
+  const anchor = lineAnchor(rows, 2, 3);
+  const moved = diffRows({patch:"@@ -4 +4,3 @@\n+rewrite\n+after\n+also\n"});
+  assert.equal(locateLines(moved,anchor).label,"new L5-6");
+  assert.equal(locateLines(moved.slice(0,3),anchor),null);
+  assert.equal(locateLines([...moved,...moved],anchor),null);
+  assert.equal(locateLines(rows,lineAnchor(rows,1)).side,"old");
+  assert.equal(diffRows({ added:true, text:"one\ntwo\n" }).length, 3);
+});
+
+test("long selections stay anchored without sharing more than the quoted excerpt", () => {
+  for (const n of [2000,2001,3000,64000]) {
+    const text="X".repeat(n-1)+"!";
+    const anchor=markdownAnchor(text,{range:{start:0,end:n}});
+    assert.ok(anchor.quote.length<=2000);
+    assert.equal(locate(text,anchor)?.end,n);
+    assert.equal(locate("Moved\n"+text,anchor)?.from,2);
+    assert.equal(locate(text.slice(0,-1)+"?",anchor),null);
+    const rows=diffRows({added:true,text:text+"\nend"});
+    for (const end of [1,2]) {
+      const line=lineAnchor(rows,1,end);
+      assert.ok(line.quote.length<=2000);
+      assert.equal(locateLines(rows,line)?.to,end);
+      assert.equal(locateLines(diffRows({added:true,text:"start\n"+text+"\nend"}),line)?.from,2);
+      assert.equal(locateLines(diffRows({added:true,text:text.slice(0,-1)+"?\nend"}),line),null);
+    }
+  }
+});
+
+test("long diff anchors find a unique move among repeated lines without rereading each range", () => {
+  const repeated="same line\n".repeat(500);
+  const quote=repeated+"only here\n"+repeated;
+  const anchor=lineAnchor(diffRows({added:true,text:quote}),1,1001);
+  const moved=diffRows({added:true,text:repeated+quote+repeated});
+  let reads=0;
+  for (const row of moved) {
+    const text=row.text;
+    Object.defineProperty(row,"text",{get() {reads++;return text;}});
+  }
+  assert.equal(locateLines(moved,anchor)?.from,501);
+  assert.ok(reads<=moved.length*6,`Read ${reads} texts for ${moved.length} rows`);
+  assert.equal(locateLines(diffRows({added:true,text:repeated+quote+quote}),anchor),null);
+  assert.equal(locateLines(diffRows({added:true,text:quote+quote}),anchor),anchor);
+});
+
+test("Markdown retains source offsets and matches only a unique moved quote", () => {
+  const text = "# A 📌\n\nChoose **B**.\nNext.\n", start = text.indexOf("Choose");
+  const a = markdownAnchor(text, { range: { start, end:text.length } });
+  assert.equal(a.label, "new L3-4");
+  assert.equal(a.quote, "Choose **B**.\nNext.\n");
+  assert.equal(locate("Extra line\n" + text, a).from, 4);
+  assert.equal(locate("Extra line\n" + text + text, a), null);
+  assert.equal(locate("Rewritten", a), null);
+  assert.equal(markdownAnchor("a a", { text:"a" }), null);
+});
+
+test("Space and session scope exclude other Spaces and remote terminals", () => {
+  const space = { id:"s1", folder:"/one", tabs:[{id:"tab"}] };
+  const ctx = spaceContext(space, {space:"s1",terminal:"t2",cwd:"/two"},
+    [{tab:"tab",terminal:"t2",cwd:"/two"}, {tab:"other",terminal:"t3",cwd:"/three"}],
+    [{address:"t4",space:"s1"}, {address:"away/t5",space:"s1"}, {address:"t6",space:"s2"}],
+    [{address:"t4",foreground:{cwd:"/four"}}]);
+  assert.deepEqual(ctx.folders, ["/two","/four","/one"]);
+  assert.equal(ctx.agents.length, 1);
+  assert.equal(spaceContext({...space,machine:"remote"}), null);
+  const a = {path:"a", add:1, delete:0, stamp:[1]}, b = {path:"b", add:null, delete:null, stamp:[2]};
+  assert.deepEqual(watched([a,b], stamps([a])), [b]);
+  assert.deepEqual(totals([a,b]), {added:1,removed:0,unknown:1});
+  assert.notEqual(scopeKey("s1", {root:"a",branch:"b"}), scopeKey("s1", {root:"a",branch:"c"}));
+});
+
+test("prefer current pane foreground over stale launch and Space folders", () => {
+  const c = spaceContext({id:"s",folder:"/start",tabs:[{id:"tab",active:true}]},null,
+    [{tab:"tab",terminal:"t2",cwd:"/old",focused:true}],[],
+    [{address:"t2",foreground:{cwd:"/live"},cwd:"/start"}]);
+  assert.deepEqual(c.folders, ["/live","/start"]);
+  assert.equal(c.terminal, "t2");
+});
+
+test("handoff selects only an installed Markr skill and matching launcher", async t=>{
+  const {parent}=fixture(t);
+  const {copyFileSync,chmodSync}=await import("node:fs");
+  const bin=join(parent,".local","bin"), mod=join(parent,"mods","markr");
+  mkdirSync(bin,{recursive:true});
+  mkdirSync(mod,{recursive:true});
+  const helper=join(mod,"review.py");
+  copyFileSync(script,helper);
+  chmodSync(helper,0o700);
+  const mode=(recipient,path=bin)=>JSON.parse(execFileSync("python3",["-I","-B","-c",
+    'import runpy,sys,os;p=sys.argv.pop(1);m=runpy.run_path(p);base=sys.argv.pop(1);m["Path"].home=classmethod(lambda cls:cls(base));os.environ["PATH"]=sys.argv.pop(1);m["main"]()',
+    helper,parent,path,JSON.stringify({action:"threads",recipient,scope:"demo",share:[{id:"one",body:"test"}]})],
+    {encoding:"utf8"})).replyMode;
+  assert.equal(mode("codex"),"bundled");
+  symlinkSync(helper,join(bin,"markr"));
+  assert.equal(mode("codex"),"cli");
+  const skill=join(parent,".agents","skills","markr");
+  mkdirSync(skill,{recursive:true});
+  writeFileSync(join(skill,"SKILL.md"),"---\nname: markr\n---\n");
+  assert.equal(mode("codex"),"skill");
+  assert.equal(mode("claude-code"),"cli");
+  assert.equal(mode(null),"cli");
+  const claude=join(parent,".claude","skills");
+  mkdirSync(claude,{recursive:true});
+  symlinkSync(skill,join(claude,"markr"));
+  assert.equal(mode("claude-code"),"skill");
+  assert.equal(mode("claude"),"skill");
+  assert.equal(mode("unknown"),"cli");
+  assert.equal(mode(null,"/bin"),"local");
+  symlinkSync("/bin/false",join(parent,"markr"));
+  assert.equal(mode("other",parent),"local");
+});
+
+test("markr CLI replies to a shared note without exposing the internal request interface", async t => {
+  const {parent,root} = fixture(t);
+  const {copyFileSync,chmodSync}=await import("node:fs");
+  const mod=join(parent,"mods","markr"), bin=join(parent,"bin");
+  mkdirSync(mod,{recursive:true});
+  mkdirSync(bin);
+  const helper=join(mod,"review.py");
+  copyFileSync(script,helper);
+  chmodSync(helper,0o700);
+  symlinkSync(helper,join(bin,"markr"));
+  const invoke=(...args)=>execFileSync("markr",args,{cwd:root,env:{...process.env,PATH:bin+":"+process.env.PATH},
+    stdio:"pipe",encoding:"utf8"});
+  assert.match(invoke("--help"),/markr reply/);
+  const request = JSON.stringify({action:"threads",scope:"demo",share:[
+    {id:"one",body:"Where?",anchor:fileNote(),path:"notes.md"}]});
+  assert.throws(()=>invoke(request),{status:2});
+  const data = JSON.parse(execFileSync("python3",["-I","-B",helper,request],{encoding:"utf8"}));
+  const {code,key}=data.threads.one;
+  assert.equal(JSON.parse(invoke("read",code)).body,"Where?");
+  assert.ok(JSON.parse(invoke("reply",code,"It's line 3.\nSee the list.")).ok);
+  assert.throws(()=>invoke("reply",code,""),{status:1});
+  assert.throws(()=>invoke("reply",code.slice(1),"bad"),{status:1});
+  assert.ok(JSON.parse(invoke("addressed",code,"Updated.")).ok);
+  const replies=JSON.parse(invoke("read",key)).replies;
+  assert.equal(replies.length,2);
+  assert.equal(replies[0].body,"It's line 3.\nSee the list.");
+  assert.equal(replies[1].addressed,true);
+});
+
+test("an existing shared thread keeps its original reference and replies during upgrade", async t=>{
+  const {parent}=fixture(t);
+  const {copyFileSync}=await import("node:fs");
+  const mod=join(parent,"mods","markr"), data=join(parent,"data","markr-threads");
+  mkdirSync(data,{recursive:true});
+  mkdirSync(mod,{recursive:true});
+  const helper=join(mod,"review.py");
+  copyFileSync(script,helper);
+  const key="abcd".repeat(8), scope="old", id="existing", note={id,body:"test"};
+  execFileSync("python3",["-I","-B","-c",[
+    "import hashlib, sqlite3, sys",
+    "db=sqlite3.connect(sys.argv[1])",
+    "db.execute('CREATE TABLE threads (scope TEXT, id TEXT, ref TEXT UNIQUE, note TEXT, replies TEXT, PRIMARY KEY(scope,id))')",
+    "db.execute('INSERT INTO threads VALUES(?,?,?,?,?)',(hashlib.sha256(sys.argv[2].encode()).hexdigest(), *sys.argv[3:]))",
+    "db.commit()"
+  ].join("\n"),join(data,"threads.db"),scope,id,key,JSON.stringify(note),'[{"time":1,"author":"Agent","body":"earlier"}]']);
+  const run=(...args)=>JSON.parse(execFileSync("python3",["-I","-B",helper,...args],{encoding:"utf8"}));
+  assert.equal(run("read",key).replies[0].body,"earlier");
+  const shared=run(JSON.stringify({action:"threads",scope,share:[note]})).threads[id];
+  assert.equal(shared.key,key);
+  assert.ok(run("reply",shared.code,"after upgrade").ok);
+  assert.deepEqual(run("read",key).replies.map(r=>r.body),["earlier","after upgrade"]);
+});
+
+test("agents can reply only to shared, open threads; replies keep their order and scope", t => {
+  const { parent } = fixture(t);
+  const invoke = args => JSON.parse(execFileSync("python3", ["-I", "-B", "-c",
+    'import runpy,sys; p=sys.argv.pop(1);m=runpy.run_path(p);m["main"].__globals__["DATA"]=m["Path"](sys.argv.pop(1));m["main"]()',
+    script, parent, ...args], {encoding:"utf8"}));
+  const query = fields => invoke([JSON.stringify({action:"threads",...fields})]);
+  const id = "topic17", scope = "space-one", note = {id, path:"note.md", body:"Fix this", anchor:fileNote()};
+  assert.deepEqual(query({scope, ids:[id]}).threads, {});
+  const shared = query({scope, share:[note]}).threads[id];
+  const key = shared.key;
+  assert.match(shared.code, /^[A-Z2-9]{10}$/);
+  assert.equal(invoke(["read",shared.code]).body, "Fix this");
+  const second = query({scope:"space-two", share:[{...note,body:"Separate note"}]}).threads[id];
+  assert.notEqual(second.code, shared.code);
+  assert.equal(invoke(["read",second.code]).body, "Separate note");
+  assert.ok(invoke(["read",shared.code.slice(0,6)]).error);
+  query({scope:"space-two", remove:[id]});
+  assert.ok(invoke(["read",second.code]).error);
+  assert.equal(invoke(["read",key]).body, "Fix this");
+  assert.ok(invoke(["reply",key,"Done"]).ok);
+  assert.deepEqual(query({scope:"space-two", ids:[id]}).threads, {});
+  assert.equal(query({scope, ids:[id]}).threads[id].replies[0].body,"Done");
+  assert.equal(query({scope, share:[{...note,body:"Next"}]}).threads[id].code,shared.code);
+  assert.equal(invoke(["read",key]).replies.length,1);
+  assert.ok(invoke(["addressed",shared.code,"Fixed the example"]).ok);
+  assert.equal(invoke(["read",key]).replies[1].addressed,true);
+  query({scope, close:[id]});
+  assert.ok(invoke(["reply",key,"Late"]).error);
+  assert.ok(invoke(["reply","../outside","Bad"]).error);
+  assert.equal(query({scope, ids:[id]}).threads[id].replies.length,2);
+  const reopened = query({scope, share:[note]}).threads[id];
+  assert.notEqual(reopened.key,key);
+  assert.notEqual(reopened.code,shared.code);
+  assert.ok(invoke(["reply",shared.code,"Stale reply"]).error);
+  assert.ok(invoke(["reply",reopened.code,"New reply"]).ok);
+  assert.equal(invoke(["read",reopened.key]).replies.at(-1).body,"New reply");
+  query({scope, remove:[id]});
+  assert.deepEqual(query({scope, ids:[id]}).threads,{});
+});
+
+test("safe local figures and UTF-16 offsets across Markdown selections", async t => {
+  const {root, parent, write} = fixture(t);
+  const {pageBlocks, selectionIn} = await import("./mods/markr/model.js");
+  write("shape.svg",'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 17"><rect width="42" height="17"/></svg>');
+  write("unsafe.svg",'<svg width="20" height="20" onload="bad()"></svg>');
+  const text = ["# ✨ 📌","~~~mermaid","flowchart LR","A[Input] --> B[Save]","~~~",
+    "![icon](shape.svg)","![escape](../shape.svg)","![remote](https://bad.invalid/x.svg)","![x](unsafe.svg)",
+    "```mermaid","sequenceDiagram","Editor->>Review: Open","Review-->>Editor: Ready","```",
+    "```mermaid","pie","title No","```","Select **this** after diagrams."].join("\r\n");
+  write("plan.md",text);
+  const theme = ["#111111","#aaaaaa","#cccccc","#454545","#ddaabb"];
+  const input = {action:"preview", root, plan:true,render:theme,file:{path:"plan.md",old:"plan.md"}};
+  const preview = JSON.parse(execFileSync("python3", ["-I", "-B", "-c",
+    'import runpy,sys; p=sys.argv.pop(1);m=runpy.run_path(p);m["main"].__globals__["DATA"]=m["Path"](sys.argv.pop(1))/"tmp";m["main"]()',
+    script, parent, JSON.stringify(input)], {encoding:"utf8"}));
+  assert.deepEqual(preview.figures.map(f => !!f.asset),[true,true,false,false,false,true,false]);
+  assert.equal(preview.figures[1].width,42);
+  const blocks = pageBlocks(text,preview.figures);
+  const after = blocks.at(-1), i = after.text.indexOf("this");
+  const anchor = selectionIn(text,after,{range:{start:i,end:i+4}});
+  assert.equal(anchor.quote,"this");
+  assert.equal(anchor.from,text.split("\r\n").findIndex(l => l.includes("Select **this")) + 1);
+  assert.equal(blocks.map(b=>text.slice(b.start,b.end)).join(""),text);
+});
+
+test("Space pins survive reopening, stay local, and can be forgotten independently", async t => {
+  const {root, parent} = fixture(t);
+  const api = join(parent,"checkout-api");
+  execFileSync("git", ["init","-q","-b","main",api]);
+  const space = {id:"first", active:true, folder:parent, name:"Checkout", named:true, tabs:[]};
+  const {open:create,cx,settle,requests,stored:saved} = await panelFixture({
+    spaces:()=>[space], agents:()=>[], panes:()=>[], terminals:()=>[], focused:()=>null
+  });
+  const open = async () => {
+    const p = create();
+    p.switchView(spaceContext(space,null,[],[],[]),cx);
+    await settle();
+    assert.equal(p.error,null);
+    return p;
+  };
+  const panel = await open();
+  assert.equal(panel.suggestions?.length,2);
+  assert.equal(saved.size,0);
+  panel.attach(cx, root, false);
+  await settle();
+  assert.equal(panel.tree.root,root);
+  assert.equal(saved.size,0);
+  panel.attach(cx, root, true);
+  await settle();
+  panel.attach(cx, api, true);
+  await settle();
+  assert.equal(panel.tree.root,api);
+  assert.equal(panel.repositories.length,2);
+  panel.dirty.add(api);
+  panel.scan(cx,false,true);
+  await settle();
+  assert.deepEqual(requests.at(-1).changed,[api]);
+  assert.equal(requests.at(-1).pinned,undefined);
+  assert.equal(panel.tree.root,api);
+  assert.equal(requests.at(-1).names?.length || 0,0);
+  assert.equal(panel.repositories.length,2);
+  space.id = "second";
+  assert.equal((await open()).repositories.length,0);
+  space.id = "first";
+  space.name = "Renamed";
+  const reopened = await open();
+  assert.deepEqual(Array.from(reopened.repositories,r=>r.root),[root,api]);
+  reopened.forget(cx,root);
+  await settle();
+  assert.deepEqual(Array.from((await open()).repositories,r=>r.root),[api]);
+  reopened.attach(cx,root,true);
+  space.id = "other";
+  await settle();
+  assert.equal((await open()).repositories.length,0);
+  space.id = "first";
+  assert.deepEqual(Array.from((await open()).repositories,r=>r.root),[api]);
+});
+
+test("standalone control, idle scans, burst handling and foreground catch-up", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const model = await import("./mods/markr/model.js");
+  const source = readFileSync(new URL("./mods/markr/main.js",import.meta.url),"utf8");
+  let tick, click, pending;
+  let active = true;
+  const calls = [], watches = [];
+  const host = { ...model, View:class {}, theme:()=>({}),settings:()=>({}),
+    layout:()=>({id:"root",children:[{id:"tabs"}]}),checking:()=>false,props:()=>null,
+    home:()=>"/home/test", appHome:()=>"/herdr",window:()=>({active,visible:true}),
+    localStorage:{getItem:()=>null}, InputState:{new:()=>({on(){}})},
+    TextareaState:{new:()=>({})},VirtualListScrollHandle:{new:()=>({})},
+    run:(...a)=>calls.push(a), watchFolder:dir=>{
+      const w = {dir};
+      const promise = new Promise(resolve=>w.resolve=resolve);
+      promise.cancel = ()=>{w.closed=true;w.resolve([])};
+      watches.push(w);
+      return promise;
+    }
+  };
+  const chain = new Proxy({}, {get:(_,key)=>(...args)=>{
+    if (key==="on_click") click=args[0];
+    if (key==="when" && args[0]) args[1](chain);
+    return chain;
+  }});
+  host.div=host.svg=host.h_flex=()=>chain;
+  const Panel = runInNewContext(source.slice(source.indexOf("const node =")).replace("export default class", "class") + "\nMarkr",host);
+  const c = {notify(){},sleep:async()=>{},timer:{every:(ms,fn)=>tick=fn},spawn:fn=>pending=fn(c)};
+  const button = new Panel();
+  button.init({role:"toggle"},c);
+  button.render(c);
+  click({},c);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[["mod.open",{name:"markr"}]]);
+  const panel = new Panel();
+  panel.init({},c);
+  panel.trees = [{root:"/home/test"},{root:"/sample"}];
+  panel.repositories = [{root:"/sample",worktrees:[{root:"/sample"},{root:"/sample/links/draft"}]}];
+  panel.retryAt = 0;
+  let scans=0;
+  panel.scan = () => { scans++; panel.dirty.clear(); panel.catchUp=false; };
+  for (let i=0;i<100;i++) tick(c);
+  assert.equal(scans,0);
+  assert.equal(watches.length,1);
+  watches[0].resolve(["/sample/node_modules/a","/sample/links/draft/plan.md"]);
+  await new Promise(resolve=>setImmediate(resolve));
+  tick(c);
+  assert.equal(scans,0);
+  watches[1].resolve(["/sample/plan.md","/sample/code","/sample/plan.md"]);
+  await new Promise(resolve=>setImmediate(resolve));
+  tick(c);
+  assert.equal(scans,1);
+  active=false;
+  tick(c);
+  assert.equal(watches.at(-1).closed,true);
+  active=true;
+  tick(c);
+  assert.equal(scans,2);
+  // The receiver may have answered before the first folder watch was installed.
+  panel.scope = "session";
+  panel.notes = [{id:"fast",shared:true}];
+  let reads = 0;
+  panel.refreshReplies = () => {
+    assert.equal(watches.at(-1).dir,"/herdr/data/markr-threads");
+    reads++;
+  };
+  tick(c);
+  tick(c);
+  assert.equal(reads,1);
+  for (let i=0;i<100;i++) tick(c);
+  assert.equal(reads,1);
+  panel.fetching = panel.scope;
+  watches.at(-1).resolve(["/herdr/data/markr-threads/reply"]);
+  await new Promise(resolve=>setImmediate(resolve));
+  tick(c);
+  assert.equal(reads,1);
+  panel.fetching = null;
+  tick(c);
+  assert.equal(reads,2);
+  assert.equal(scans,2);
+  panel.stopWatching();
+  await pending;
+});
+
+test("selection capture reads only the original agent, handles wide cells, wraps and reverse ranges", async () => {
+  const {captureQuote,selectedAgent} = await import("./mods/markr/model.js");
+  const agent = {space:"s",tab:"tab",address:"t2",app:"codex"};
+  const selection = {start:{row:8,col:0},end:{row:6,col:1}};
+  const front = {space:"s",tab:"tab",terminal:"t2",selection};
+  const target = selectedAgent({id:"s",agents:[agent]},front,[]);
+  assert.equal(selectedAgent({id:"other",agents:[agent]},front,[]),undefined);
+  const cells = s=>Array.from(s,text=>({text,wide:text==="文"}));
+  const note = captureQuote(target,(id,start,count)=>{
+    assert.deepEqual([id,start,count],["t2",6,3]);
+    return {rows:[{cells:cells("a文o"),wrapped:true},{cells:cells("ne")},{cells:cells("x other")}]};
+  });
+  assert.equal(note.anchor.quote,"文one\nx");
+  assert.throws(()=>captureQuote(target,()=>null),/moved/);
+  assert.throws(()=>captureQuote({...target,selection:{start:{row:0,col:0},end:{row:128,col:1}}},()=>assert.fail()),/128/);
+});
+
+test("annotation button and shortcut share a private, selection-bound popup",async()=>{
+  const space = {id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const agent = {space:"s",tab:"tab",address:"t1",pane:"p1",app:"codex",status:"idle",tab_name:"Local review title"};
+  const focus = {space:"s",tab:"tab",terminal:"t1",selection:null};
+  const selection = {start:{row:5,col:0},end:{row:5,col:3}};
+  const events={}, clicks={}, labels=[], overlays=[], closed=[], notices=[], calls=[], timers=[], sends=[];
+  const transitions=[],theme=()=>({foreground:"#fefefe",accent:"#aabbcc",ansi2:"#88aa66"});
+  let reduced=true,now=1700000000000;
+  let props={role:"toggle"}, reads=0;
+  const stack={id:"review-body",type:"stack",active:"main",children:[
+    {id:"main"},{id:"review",content:{mod:"markr",props:{role:"panel"}}}]};
+  const el=()=>new Proxy({},{
+    get:(node,k,chain)=>(...args)=>{
+      if (k==="id") node.id=args[0];
+      if (k==="when" && args[0]) args[1](chain);
+      if (k==="on_click") clicks[node.id]=args[0];
+      if (k==="on_mouse_down_out" || k==="on_window_mouse_up") events[k]=args.at(-1);
+      if (k==="transition") transitions.push(args[0]);
+      if (k==="child" && typeof args[0]==="string") labels.push(args[0]);
+      return chain;
+    }
+  });
+  const window=Object.assign(()=>({active:true,visible:true,platform:"macos"}),
+    {viewport_size:()=>({width:800,height:640})});
+  const {open,cx,stored,settle}=await panelFixture({
+    div:el,h_flex:el,v_flex:el,svg:el,Textarea:{new:el},window,
+    props:()=>props,layout:()=>stack,settings:()=>({zoom:1.25}),theme,
+    Date:class extends Date {static now(){return now;}},
+    spaces:()=>[space],agents:()=>[agent],terminals:()=>[],panes:()=>[],focused:()=>focus,
+    keys:()=>[{section:"terminal",keys:"cmd-shift-a",action:"markr.annotate"}],
+    openOverlay:spec=>{overlays.push(spec);return "overlay"+overlays.length;},
+    closeOverlay:id=>closed.push(id),notify:n=>notices.push(n),
+    terminalRows:(addr,from,count)=>{
+      reads++;
+      assert.deepEqual([addr,from,count],["t1",5,1]);
+      return {rows:[{cells:Array.from("demo text",text=>({text}))}]};
+    },
+    run:(name,args)=>{calls.push(name);stack.active=args.child;},
+    hc:async args=>{sends.push(args);return {code:0};},
+    exec:async(cmd,args)=>{
+      if (cmd==="/usr/bin/osascript") {
+        assert.doesNotMatch(JSON.stringify(args),/demo/);
+        return {code:0,stdout:String(reduced)};
+      }
+      const req=JSON.parse(args.at(-1));
+      if (req.share) assert.doesNotMatch(JSON.stringify(req.share),/Local review title/);
+      const threads=Object.fromEntries((req.share||[]).map(n=>[n.id,{key:"ref",code:"ABCDEFGHJ2",replies:[]}]));
+      return {code:0,stdout:JSON.stringify({trees:[],repositories:[],suggestions:[],missing:[],threads})};
+    }
+  });
+  cx.timer.after=(_,fn)=>{timers.push(fn);return {cancel(){}};};
+  const flush=()=>{while(timers.length) timers.shift()(cx);};
+  const toggle=open();
+  function drag() {
+    toggle.render(cx);
+    focus.selection=null;
+    events.on_mouse_down_out({button:"left"},cx);
+    focus.selection=selection;
+    events.on_window_mouse_up({position:{x:793,y:4}},cx);
+    flush();
+  }
+  const overlay=()=>{
+    props={...overlays.at(-1).props,overlay:"overlay"+overlays.length};
+    const view=open();
+    view.render(cx);
+    flush();
+    return view;
+  };
+  toggle.annotate(cx);
+  space.machine="remote";
+  drag();
+  assert.equal(overlays.length,0);
+  delete space.machine;
+  drag();
+  await settle();
+  assert.equal(overlays[0].kind,"window");
+  const stale=overlay();
+  assert.equal(stale.tip.animate,false);
+  assert.equal(reads,0);
+  focus.terminal="other";
+  clicks["annotate-selection"]({},cx);
+  assert.deepEqual(closed,["overlay1"]);
+  assert.equal(reads,0);
+  stale.close();
+  focus.terminal="t1";
+  reduced=false;
+  now+=600000;
+  drag();
+  await settle();
+  const tip=overlay();
+  clicks["annotate-selection"]({},cx);
+  tip.close();
+  const form=overlay();
+  assert.equal(overlays.at(-1).kind,"popup");
+  assert.equal(overlays.at(-1).frame,"none");
+  assert.ok(transitions.includes("width") && transitions.includes("height"));
+  const {start,end}=form.popup.reveal;
+  assert.ok(start.x>0 && start.x+start.width<=end.width);
+  assert.equal(start.y,0);
+  assert.equal(start.height,35);
+  assert.ok(start.width<end.width);
+  for (const o of overlays) {
+    assert.ok(o.at.x>=0 && o.at.x+o.width*1.25<=800);
+    assert.ok(o.at.y>=0 && o.at.y+o.height*1.25<=640);
+    assert.doesNotMatch(JSON.stringify(o.props),/demo/);
+  }
+  assert.equal(reads,1);
+  assert.ok(labels.includes("demo"));
+  assert.equal(labels.some(l=>["Question","Replace","Reject","Approve","Suggest"].includes(l)),false);
+  assert.equal(clicks["save-annotation"],undefined);
+  assert.equal(clicks["send-annotation"],undefined);
+  clicks["cancel-annotation"]({},cx);
+  form.close();
+  assert.equal(stored.size,0);
+  assert.deepEqual(calls,[]);
+  transitions.length=0;
+  toggle.annotate(cx);
+  assert.equal(overlays.at(-1).kind,"dialog");
+  const second=overlay();
+  assert.equal(transitions.length,0);
+  second.comment.set_value("  Check this  ");
+  second.render(cx);
+  space.machine="remote";
+  clicks["save-annotation"]({},cx);
+  assert.equal(notices.length,1);
+  assert.equal(stored.size,0);
+  delete space.machine;
+  clicks["save-annotation"]({},cx);
+  second.saveSelection();
+  second.close();
+  assert.deepEqual(calls,["layout.select"]);
+  props={role:"panel"};
+  const panel=open();
+  panel.handle={focus(){}};
+  panel.body=el;
+  panel.render(cx);
+  flush();
+  await settle();
+  assert.equal(panel.notes.length,1);
+  assert.equal(panel.notes[0].body,"Check this");
+  assert.equal(panel.notes[0].sessionTitle,"Local review title");
+  assert.equal(panel.notes[0].source.address,"t1");
+  assert.equal(panel.notes[0].anchor.quote,"demo");
+  assert.equal(panel.notes[0].shared,undefined);
+  assert.equal(panel.notes[0].intent,undefined);
+  assert.ok(panel.tree.session);
+  assert.equal(sends.length,0);
+  assert.ok(labels.includes("Save locally"));
+  panel.toolbar({});
+  assert.ok(labels.includes("Send to agent (1)"));
+  panel.noteList(theme(), {agents:[agent]});
+  assert.ok(labels.includes("Not sent"));
+  const id=panel.notes[0].id;
+  clicks["send-"+id]({},cx);
+  await settle();
+  assert.equal(sends.length,1);
+  assert.doesNotMatch(JSON.stringify(sends),/Local review title/);
+  assert.equal(panel.notes[0].delivery.status,"Sent");
+  assert.equal(stack.active,"review");
+  panel.leave();
+  panel.render(cx);
+  agent.status="working";
+  toggle.annotate(cx);
+  const direct=overlay();
+  direct.comment.set_value("Please clarify");
+  direct.render(cx);
+  assert.ok(labels.includes("Send now"));
+  clicks["send-annotation"]({},cx);
+  direct.close();
+  props={role:"panel"};
+  panel.render(cx);
+  flush();
+  await settle();
+  assert.equal(sends.length,2);
+  assert.deepEqual([...sends.at(-1).slice(0,4)],["send","--if","working","t1"]);
+  assert.match(sends.at(-1)[4],/Please clarify/);
+  assert.doesNotMatch(sends.at(-1)[4],/Check this/);
+  assert.equal(stack.active,"main");
+  assert.equal(panel.notes[1].delivery.status,"Sent");
+  panel.render(cx);
+  agent.status="idle";
+  toggle.annotate(cx);
+  const keyboard=overlay();
+  keyboard.comment.set_value("Only this note");
+  keyboard.comment.emit("submit",{secondary:false},cx);
+  assert.equal(stack.active,"main");
+  keyboard.comment.emit("submit",{secondary:true},cx);
+  keyboard.comment.emit("submit",{secondary:true},cx);
+  keyboard.close();
+  props={role:"panel"};
+  panel.render(cx);
+  flush();
+  await settle();
+  assert.equal(sends.length,3);
+  assert.match(sends.at(-1).at(-1),/Only this note/);
+  assert.equal(stack.active,"main");
+  assert.equal(panel.notes[2].delivery.status,"Sent");
+  panel.comment.set_value("unrelated draft");
+  panel.edit={id:"draft"};
+  panel.acceptCapture({...panel.notes[0],id:"second"},cx);
+  assert.equal(panel.notes.length,4);
+  assert.equal(panel.comment.value(),"unrelated draft");
+  assert.equal(panel.edit.id,"draft");
+});
+
+test("send one session note to its original agent without sending the rest",async()=>{
+  const space={id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const source={space:"s",tab:"tab",address:"t1",pane:"p1",app:"codex"};
+  const a={...source,status:"idle"}, b={...a,address:"t2"};
+  const calls=[],notices=[],shared=[];
+  let code=0;
+  let validCode=true;
+  const {open,cx,settle}=await panelFixture({
+    spaces:()=>[space],agents:()=>[a,b],focused:()=>({space:"s",tab:"tab",terminal:"t2"}),
+    terminals:()=>[],panes:()=>[],notify:n=>notices.push(n),
+    hc:async args=>{calls.push(args);return {code};},
+    exec:async (_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      if (req.share) shared.push(req.share.map(n=>n.id));
+      const threads=Object.fromEntries((req.share||[]).map(n=>[n.id,{key:"ref",code:validCode?"ZXCVBN7654":null,replies:[]}]));
+      return {code:0,stdout:JSON.stringify({threads,replyMode:req.recipient==="codex"?"skill":"cli",
+        trees:[],repositories:[],missing:[],suggestions:[]})};
+    }});
+  const p=open();
+  p.switchView(spaceContext(space,{space:"s",terminal:"t2"},[],[a,b],[]),cx);
+  await settle();
+  const note={id:"one",source,path:"codex t1",anchor:{kind:"session",label:"Session",quote:"quoted"},body:"Explain"};
+  p.acceptCapture(note,cx);
+  p.acceptCapture({...note,id:"two",body:"separate draft"},cx);
+  p.sendSessionNote(cx,p.notes[0],"idle");
+  p.sendSessionNote(cx,p.notes[0],"idle");
+  await settle();
+  assert.equal(calls.length,1);
+  assert.deepEqual([...calls[0].slice(0,4)],["send","--if","idle","t1"]);
+  assert.match(calls[0][4],/quoted[\s\S]*Explain[\s\S]*Reply via Markr.*#ZXCVBN7654/);
+  assert.match(calls[0][4],/Markr: Session feedback[\s\S]*You highlighted: "quoted"/);
+  assert.doesNotMatch(calls[0][4],/codex t1/);
+  assert.doesNotMatch(calls[0][4],/python3|\.py|markr reply|reply ref/);
+  assert.doesNotMatch(calls[0][4],/separate draft/);
+  assert.deepEqual(shared,[["one"]]);
+  assert.equal(p.notes[0].delivery.status,"Sent");
+  assert.equal(p.notes[1].delivery,undefined);
+  assert.equal(p.mode,null);
+  p.sendSessionNote(cx,p.notes[0],"idle");
+  a.status="working";
+  p.sendSessionNote(cx,p.notes[1],"idle");
+  p.sendSessionNote(cx,p.notes[1],"working");
+  a.status="blocked";
+  await settle();
+  assert.equal(calls.length,1);
+  assert.notEqual(p.notes[1].delivery?.status,"Sent");
+  a.status="working";
+  code=10;
+  p.sendSessionNote(cx,p.notes[1],"working");
+  await settle();
+  assert.equal(calls.length,2);
+  assert.equal(calls[1][2],"working");
+  assert.notEqual(p.notes[1].delivery?.status,"Sent");
+  assert.match(p.sendErrors.get("two"),/changed state/i);
+  assert.equal(p.mode,null);
+  code=0;
+  validCode=false;
+  p.sendSessionNote(cx,p.notes[1],"working");
+  await settle();
+  assert.equal(calls.length,2);
+  assert.match(p.sendErrors.get("two"),/thread/i);
+  validCode=true;
+  p.sendSessionNote(cx,p.notes[1],"working");
+  space.id="another-space";
+  await settle();
+  assert.equal(calls.length,2);
+  assert.notEqual(p.notes[1].delivery?.status,"Sent");
+  space.id="s";
+  p.sendSessionNote(cx,p.notes[1],"working");
+  a.pane="new-pane";
+  await settle();
+  assert.equal(calls.length,2);
+  assert.notEqual(p.notes[1].delivery?.status,"Sent");
+});
+
+test("a seen done turn reaches its original agent; send errors survive a refresh",async()=>{
+  const space={id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const source={space:"s",tab:"tab",address:"t1",pane:"p1",app:"codex"};
+  const a={...source,status:"idle"}, terminal={address:"t1",state:"live",status:"done",agent:"codex"};
+  const calls=[],labels=[];
+  const el=()=>new Proxy({}, {get:(_,key,chain)=>(...args)=>{
+    if (key==="when" && args[0]) args[1](chain);
+    if (key==="child" && typeof args[0]==="string") labels.push(args[0]);
+    return chain;
+  }});
+  let code=0;
+  const {open,cx,settle}=await panelFixture({
+    spaces:()=>[space],agents:()=>[a],focused:()=>null,terminals:()=>[terminal],panes:()=>[],
+    div:el,h_flex:el,v_flex:el,svg:el,Textarea:{new:el},settings:()=>({}),notify:()=>{},
+    hc:async args=>{
+      calls.push(args);
+      if (args.includes("--if") && terminal.status==="done") return {code:10};
+      return {code,stderr:"private error output"};
+    },
+    exec:async (_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      const threads=Object.fromEntries((req.share||[]).map(n=>[n.id,{key:"ref",code:"ABCDEFGHJ3",replies:[]}]));
+      return {code:0,stdout:JSON.stringify({threads,trees:[],repositories:[],missing:[],suggestions:[]})};
+    }});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[a],[terminal]),cx);
+  await settle();
+  const note={id:"a",source,path:"codex t1",anchor:{kind:"session",label:"Session",quote:"quoted"},body:"Explain"};
+  p.acceptCapture(note,cx);
+  p.acceptCapture({...note,id:"b",body:"another"},cx);
+  p.sendSessionNote(cx,p.notes[0],"idle");
+  await settle();
+  assert.equal(p.notes[0].delivery?.status,"Sent");
+  assert.equal(calls.length,1);
+  assert.deepEqual([...calls[0].slice(0,-1)],["send","t1"]);
+  terminal.status="blocked";
+  p.sendSessionNote(cx,p.notes[1],"idle");
+  await settle();
+  assert.equal(calls.length,1);
+  terminal.status="idle";
+  code=9;
+  p.sendSessionNote(cx,p.notes[1],"idle");
+  await settle();
+  assert.equal(calls.length,2);
+  assert.notEqual(p.notes[1].delivery?.status,"Sent");
+  p.scan(cx,true);
+  await settle();
+  const colors={accent:"#6699cc",ansi2:"#aabbcc",foreground:"#eeeeee"};
+  p.noteList(colors,{agents:[a]});
+  p.toolbar({});
+  for (const text of ["Sent","Not sent","Go to agent","Edit","Reply","Approve","Resolve","Delete"])
+    assert.ok(labels.includes(text),text);
+  assert.ok(labels.some(l=>/blocked/i.test(l)));
+  assert.ok(labels.includes("Send to agent (1)"));
+  assert.ok(!labels.some(l=>l.includes("private error output")));
+  code=0;
+  p.sendSessionNote(cx,p.notes[1],"idle");
+  await settle();
+  assert.equal(calls.length,3);
+  assert.equal(p.notes[1].delivery.status,"Sent");
+  labels.length=0;
+  p.noteList(colors,{agents:[a]});
+  assert.ok(!labels.some(l=>/blocked/i.test(l)));
+  p.acceptCapture({...note,id:"third",body:"for first agent"},cx);
+  p.acceptCapture({...note,id:"fourth",body:"also for first agent"},cx);
+  p.acceptCapture({...note,id:"fifth",source:{...source,address:"t2"},body:"for another agent"},cx);
+  p.toolbar({});
+  assert.ok(labels.includes("Send by agent (3)"));
+  p.handoff(cx);
+  assert.deepEqual([...p.included],["third","fourth"]);
+  p.sendView({},{agents:[a]});
+  assert.ok(labels.includes("Send 2 to agent"));
+  assert.equal(calls.length,3);
+  p.send(cx);
+  await settle();
+  assert.equal(calls.length,4);
+  assert.match(calls[3].at(-1),/also for first agent/);
+  assert.doesNotMatch(calls[3].at(-1),/another agent|Explain/);
+  assert.equal(p.notes.at(-1).delivery,undefined);
+  p.mode=null;
+  p.compose(note.anchor,cx,{path:note.path,anchor:note.anchor,replyTo:note.id});
+  p.comment.set_value("Follow up");
+  labels.length=0;
+  p.composer({});
+  assert.ok(labels.includes("Save locally"));
+  assert.ok(labels.includes("Ctrl+Enter to send"));
+  assert.ok(!labels.includes("Ctrl+Enter to save"));
+  p.comment.emit("submit",{secondary:true},cx);
+  await settle();
+  assert.equal(calls.length,5);
+  assert.match(calls.at(-1).at(-1),/Follow up/);
+  assert.doesNotMatch(calls.at(-1).at(-1),/another agent/);
+  assert.equal(p.notes[0].delivery.status,"Sent");
+  p.compose(note.anchor,cx,p.notes[0]);
+  p.comment.set_value("Updated question");
+  a.status="blocked";
+  labels.length=0;
+  p.composer({});
+  assert.ok(!labels.includes("Ctrl+Enter to send"));
+  p.command("save",cx);
+  await settle();
+  assert.equal(calls.length,5);
+  assert.equal(p.comment.value(),"Updated question");
+  assert.ok(p.edit);
+  a.status="idle";
+  p.command("save",cx);
+  await settle();
+  assert.equal(calls.length,6);
+  assert.match(calls.at(-1).at(-1),/Updated question/);
+});
+
+test("a stale panel cannot close a shared thread changed in another panel", async () => {
+  const space={id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const source={space:"s",tab:"tab",address:"t1",app:"codex",status:"idle"};
+  const writes=[];
+  const {open,cx,settle}=await panelFixture({spaces:()=>[space],agents:()=>[source],focused:()=>null,
+    terminals:()=>[],panes:()=>[],hc:async()=>({code:0}),exec:async (_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      if (req.share || req.close || req.remove) writes.push(req);
+      return {code:0,stdout:JSON.stringify({trees:[],repositories:[],missing:[],suggestions:[],
+        threads:Object.fromEntries((req.share || []).map(n=>[n.id,{key:"ref",code:"ABCDEFGHJ4",replies:[]}]))})};
+    }});
+  const context=spaceContext(space,null,[],[source],[]);
+  const first=open();
+  first.switchView(context,cx);
+  await settle();
+  first.acceptCapture({id:"local1",path:"codex t1",source,body:"Original",anchor:fileNote()},cx,"idle");
+  await settle();
+  const stale=open();
+  stale.switchView(context,cx);
+  await settle();
+  stale.selectTree(stale.sessions,cx);
+  await settle();
+  first.change(first.notes[0],{...first.notes[0],body:"Updated"},cx);
+  await settle();
+  stale.change(stale.notes[0],{...stale.notes[0],resolved:true},cx);
+  await settle();
+  assert.equal(stale.notes[0].body,"Updated");
+  assert.match(stale.error,/changed in another view/);
+  assert.equal(writes.some(req=>req.close),false);
+});
+
+test("plan feedback reaches the helper, keeps the submitted revision, and closes on resolution", async t => {
+  const {root,parent,write,call}=snapshots(t);
+  const path="plan.md", initial="# Plan\n\nShip an example.\n";
+  write(path,initial);
+  const invoke=(...args)=>JSON.parse(execFileSync("python3",["-I","-B","-c",
+    'import runpy,sys;p=sys.argv.pop(1);m=runpy.run_path(p);m["main"].__globals__["DATA"]=m["Path"](sys.argv.pop(1));m["main"]()',
+    script,join(parent,"snapshots"),...args],{encoding:"utf8",stdio:"pipe"}));
+  const space={id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const agent={space:"s",tab:"tab",address:"t1",app:"codex",status:"idle"};
+  const sent=[];
+  const {open,cx,settle,stored}=await panelFixture({spaces:()=>[space],agents:()=>[agent],focused:()=>null,
+    terminals:()=>[],panes:()=>[],pickFiles:async()=>[join(root,path)],theme:()=>new Proxy({},{get:()=>"#998877"}),
+    hc:async args=>{sent.push([...args]);return {code:0};},
+    exec:async (_,args)=>({code:0,stdout:JSON.stringify(call(JSON.parse(args.at(-1))))})});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[agent],[]),cx);
+  await settle();
+  p.choose(cx,true);
+  await settle();
+  assert.equal(p.preview.text,initial);
+  p.compose(markdownAnchor(p.preview.text,{text:"Ship an example."}),cx);
+  p.comment.set_value("Name the example.");
+  p.finish(true,cx);
+  p.handoff(cx);
+  p.recipient=agent;
+  p.send(cx);
+  await settle();
+  assert.equal(sent.length,1);
+  assert.deepEqual(sent[0].slice(0,4),["send","--if","idle","t1"]);
+  const message=sent[0][4];
+  assert.match(message,/Ship an example\.[\s\S]*Name the example\./);
+  const key=message.match(/\breply ([A-Z2-9]{10}) /)?.[1];
+  assert.ok(key);
+  assert.equal(message.split(key).length,2);
+  assert.doesNotMatch(message,/ read | addressed |[a-f0-9]{32}|\/Users\//);
+  assert.match(message,/Do not commit or publish/);
+  assert.equal(invoke("read",key).body,"Name the example.");
+  assert.equal(p.notes[0].delivery.status,"Sent");
+  assert.ok(stored.has("feedback:"+p.scope));
+  assert.equal(invoke("reply",key,"I will use a sample checkout.").ok,true);
+  write(path,"# Plan\n\nShip a sample checkout.\n");
+  assert.equal(invoke("addressed",key,"Named the sample checkout.").ok,true);
+  p.refreshReplies(cx);
+  await settle();
+  assert.deepEqual([...p.replies(p.notes[0]).map(r=>r.body)],["I will use a sample checkout.","Named the sample checkout."]);
+  assert.equal(p.threadStatus(p.notes[0]),"Addressed. Verify");
+  const id=p.notes[0].id;
+  p.compare(cx,"feedback");
+  await settle();
+  assert.match(p.preview.patch,/-Ship an example\.\n\+Ship a sample checkout\./);
+  assert.equal(p.notes[0].id,id);
+  assert.ok(!p.notes[0].resolved);
+  p.change(p.notes[0],{...p.notes[0],resolved:true},cx);
+  await settle();
+  assert.equal(p.threadStatus(p.notes[0]),"Resolved");
+  assert.equal(p.outgoing().length,0);
+  assert.match(invoke("reply",key,"Late reply").error,/closed or unavailable/);
+});
+
+test("reopening a GitHub preview cannot retry an unconfirmed submission", async t => {
+  const {root,git,write}=fixture(t);
+  write("demo","old\n");
+  git("add",".");
+  git("commit","-qm","first");
+  const baseRefOid=git("rev-parse","HEAD").toString().trim();
+  write("demo","new\n");
+  git("commit","-qam","second");
+  const headRefOid=git("rev-parse","HEAD").toString().trim();
+  const space={id:"s",folder:root,active:true,tabs:[]};
+  const pr={number:1,url:"https://github.com/example/sample/pull/1",headRefOid,baseRefOid}, posts=[];
+  const {open,cx,settle}=await panelFixture({spaces:()=>[space],agents:()=>[],focused:()=>null,
+    terminals:()=>[],panes:()=>[],exec:async (cmd,args)=>{
+      if (cmd==="python3") return {code:0,stdout:JSON.stringify(read(JSON.parse(args.at(-1))))};
+      assert.equal(cmd,"gh");
+      if (args[1]==="list") return {code:0,stdout:JSON.stringify([pr])};
+      if (args[1]==="view") return {code:0,stdout:JSON.stringify(pr)};
+      assert.equal(args[1],"review");
+      posts.push([...args]);
+      return {code:1};
+    }});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  p.listPulls(cx,root);
+  await settle();
+  p.compareCommit(null,cx,{root,action:"pull",url:pr.url,base:"main",name:"topic",from:baseRefOid,to:headRefOid});
+  await settle();
+  p.compose(fileNote(),cx);
+  p.comment.set_value("Check this change.");
+  p.finish(true,cx);
+  const submit=async()=>{
+    p.previewPost();
+    p.post.selected.add(p.notes[0].id);
+    p.submitPost(cx);
+    await settle();
+  };
+  await submit();
+  assert.equal(p.post.uncertain,true);
+  p.mode=p.post=null;
+  await submit();
+  assert.equal(posts.length,1);
+  assert.match(p.post.error,/Check GitHub before retrying/);
+});
+
+test("capturing another response during resolution preserves the closed thread and the new note", async () => {
+  const space={id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const source={space:"s",tab:"tab",address:"t1",app:"codex",status:"idle"};
+  let releaseClose;
+  const pendingClose=new Promise(resolve=>{releaseClose=resolve;});
+  const {open,cx,settle}=await panelFixture({spaces:()=>[space],agents:()=>[source],focused:()=>null,
+    terminals:()=>[],panes:()=>[],hc:async()=>({code:0}),notify:()=>{},exec:async (_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      if (req.close) await pendingClose;
+      return {code:0,stdout:JSON.stringify({trees:[],repositories:[],missing:[],suggestions:[],
+        threads:Object.fromEntries((req.share || []).map(n=>[n.id,{key:"ref",code:"ABCDEFGHJ5",replies:[]}]))})};
+    }});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[source],[]),cx);
+  await settle();
+  p.acceptCapture({id:"local1",path:"codex t1",source,body:"Original",anchor:fileNote()},cx,"idle");
+  await settle();
+  p.change(p.notes[0],{...p.notes[0],resolved:true},cx);
+  p.acceptResponse({id:"response1",path:"codex t1",source,body:"Second note",anchor:{quote:"Captured text"}},cx);
+  releaseClose();
+  await settle();
+  assert.equal(p.notes.find(n=>n.id==="local1").resolved,true);
+  assert.equal(p.notes.find(n=>n.id==="response1").body,"Second note");
+  assert.equal(p.error,null);
+});
+
+test("a session can receive feedback without Git, never redirects or retries", async () => {
+  const space={id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const a={space:"s",tab:"tab",address:"t1",app:"codex",status:"working"},b={...a,address:"t2",status:"idle"};
+  const sent=[];
+  const {open,cx,settle}=await panelFixture({spaces:()=>[space],agents:()=>[a,b],focused:()=>null,terminals:()=>[],panes:()=>[],
+    hc:async args=>{sent.push(args);return {code:0};},
+    exec:async (_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      const threads=Object.fromEntries((req.share||[]).map(n=>[n.id,{key:"ref",code:"ABCDEFGHJ6",replies:[]}]));
+      return {code:0,stdout:JSON.stringify({threads,trees:[],repositories:[],missing:[],suggestions:[]})};
+    }});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[a,b],[]),cx);
+  await settle();
+  p.acceptCapture({id:"local1",path:"codex t1",source:{...a},body:"Explain",
+    anchor:{kind:"session",label:"Session",quote:"rewrite"}},cx);
+  assert.equal(p.edit,undefined);
+  assert.equal(p.notes[0].body,"Explain");
+  p.handoff(cx);
+  assert.match(p.message,/rewrite/);
+  p.recipient=b;
+  p.send(cx);
+  p.recipient={...a};
+  const queue=()=>p.queued={agent:{...a},key:p.key,message:p.message,until:Date.now()+5000};
+  queue();
+  p.checkQueue(cx);
+  a.status="blocked";
+  p.checkQueue(cx);
+  assert.equal(p.queued,null);
+  assert.equal(sent.length,0);
+  a.status="working";
+  queue();
+  a.status="idle";
+  p.checkQueue(cx);
+  await settle();
+  p.checkQueue(cx);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0][3],"t1");
+  assert.equal(p.notes[0].delivery.status,"Sent");
+  assert.ok(!p.notes[0].resolved);
+});
+
+function snapshots(t) {
+  const fix=fixture(t);
+  const call=req=>JSON.parse(execFileSync("python3",["-I","-B","-c",
+    'import runpy,sys;p=sys.argv.pop(1);m=runpy.run_path(p);m["main"].__globals__["DATA"]=m["Path"](sys.argv.pop(1));m["main"]()',
+    script,join(fix.parent,"snapshots"),JSON.stringify({space:"s",...req})],{encoding:"utf8",stdio:"pipe"}));
+  return {...fix,call};
+}
+
+test("feedback compares dirty text, clean files, reversions, additions and removals without changing the index",t=>{
+  const {root,write,git,call}=snapshots(t);
+  write("staged","base\n");
+  write("normal","a\n");
+  write("revert","before\n");
+  git("add",".");
+  git("commit","-qm","fixture");
+  write("staged","staged\n");
+  git("add","staged");
+  write("staged","first draft\n");
+  write("revert","draft\n");
+  write("added.md","first\n");
+  const tree=scan([root])[0];
+  const index=git("ls-files","-s");
+  const snap=call({action:"snapshot",...tree});
+  assert.equal(snap.skipped,0);
+  write("staged","second draft\n");
+  write("normal","b\n");
+  write("revert","before\n");
+  write("new","added\n");
+  rmSync(join(root,"added.md"));
+  const req={...tree,checkpoint:snap.id};
+  const delta=call({action:"compare",...req});
+  assert.deepEqual(delta.files.map(f=>[f.path,f.status]),[["added.md","D"],["new","A"],["normal","M"],["revert","M"],["staged","M"]]);
+  const patch=path=>call({action:"preview",...req,...delta,file:delta.files.find(f=>f.path===path)}).patch;
+  assert.match(patch("staged"),/-first draft\n\+second draft/);
+  assert.match(patch("added.md"),/-first/);
+  assert.match(patch("revert"),/-draft\n\+before/);
+  assert.match(patch("normal"),/-a\n\+b/);
+  assert.throws(()=>call({action:"compare",...req,space:"other"}),/belongs to another review/);
+  assert.deepEqual(git("ls-files","-s"),index);
+});
+
+test("copy records the reviewed state, preserves the thread and compares the subsequent edit",async t=>{
+  const {root,write,git,call}=snapshots(t);
+  write("demo","original\n");
+  git("add",".");
+  git("commit","-qm","fixture");
+  write("demo","draft\n");
+  const space={id:"s",folder:root,active:true,tabs:[]};
+  const {open,cx,settle,stored}=await panelFixture({spaces:()=>[space],agents:()=>[],focused:()=>null,
+    terminals:()=>[],panes:()=>[],exec:async (_,args)=>({code:0,stdout:JSON.stringify(call(JSON.parse(args.at(-1))))})});
+  let copied;
+  cx.write_to_clipboard=s=>copied=s;
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  p.open(p.tree.files[0],cx);
+  await settle();
+  p.chooseLine(p.rows.findIndex(r=>r.kind==="+"),cx);
+  p.comment.set_value("Please use the final copy");
+  p.finish(true,cx);
+  p.handoff(cx);
+  p.send(cx,true);
+  await settle();
+  assert.match(copied,/Please use the final copy/);
+  assert.ok(stored.has("feedback:"+p.scope));
+  const id=p.notes[0].id;
+  assert.equal(p.threadStatus(p.notes[0]),"Open");
+  p.mode=null;
+  write("demo","final\n");
+  p.saveCheckpoint(cx,"review");
+  await settle();
+  const rounds=JSON.parse(stored.get("rounds:"+p.scope));
+  assert.equal(rounds.length,2);
+  assert.deepEqual(rounds[1].ids,[id]);
+  p.compare(cx,"review",rounds[0]);
+  await settle();
+  assert.equal(p.tree.files.length,0);
+  p.compare(cx,"feedback");
+  await settle();
+  assert.equal(p.tree.kind,"feedback");
+  assert.match(p.preview.patch,/-draft\n\+final/);
+  const preview=p.preview;
+  p.compare(cx,p.tree.kind,p.tree.round,true);
+  await settle();
+  assert.equal(p.preview,preview);
+  assert.equal(p.notes[0].id,id);
+  assert.equal(p.linePosition(p.notes[0].anchor),null);
+  assert.equal(p.threadStatus(p.notes[0]),"Diff changed. Verify");
+  p.mail[id]={replies:[{author:"Agent",addressed:true,time:Date.now()+1}]};
+  assert.equal(p.threadStatus(p.notes[0]),"Addressed. Verify");
+  assert.ok(!p.notes[0].resolved);
+  p.change(p.notes[0],{...p.notes[0],resolved:true,approved:true},cx);
+  await settle();
+  assert.equal(p.notes[0].approved,true);
+  p.change(p.notes[0],{...p.notes[0],resolved:false,approved:false},cx);
+  await settle();
+  assert.equal(p.outgoing().length,1);
+});
+
+test("plan comparisons retain the submitted text and skip unchanged versions",t=>{
+  const {root,write,call}=snapshots(t);
+  write("doc.md","Plan A");
+  const req={root,branch:"plan:doc.md",plan:true};
+  const {stamp}=call({...req,action:"preview",file:{path:"doc.md",old:"doc.md"}});
+  assert.match(stamp,/^[a-f0-9]{64}$/);
+  const {id}=call({...req,action:"snapshot",approved:stamp});
+  const compare=()=>call({...req,checkpoint:id,action:"compare"});
+  assert.equal(compare().files.length,0);
+  write("doc.md","Plan B");
+  assert.throws(()=>call({...req,action:"snapshot",approved:stamp}),/plan changed/);
+  const file=compare().files[0];
+  assert.equal(file.add,1);
+  assert.match(call({...req,checkpoint:id,file,action:"preview"}).patch,/-Plan A\n/);
+});
+
+test("branch browser finds local and remote refs and reviews committed changes without switching",t=>{
+  const {root,parent,write,git}=fixture(t);
+  write("doc.md","first\n");
+  git("add",".");
+  git("commit","-qm","start");
+  git("switch","-qc","feature/item");
+  write("doc.md","second\n");
+  write("new.txt","one\ntwo\n");
+  git("add",".");
+  git("commit","-qm","feature");
+  git("update-ref","refs/remotes/origin/feature/item","HEAD");
+  git("switch","-q","main");
+  write("base-only.txt","base\n");
+  git("add",".");
+  git("commit","-qm","base");
+  git("update-ref","refs/remotes/origin/main","HEAD");
+  git("symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/main");
+  git("worktree","add","-q","-b","linked",join(parent,"other"));
+  write("doc.md","local edits\n");
+  write("loose.txt","not committed\n");
+  const index=join(root,".git","index"),before=statSync(index).mtimeMs;
+  const {branches,base}=read({action:"branches",root});
+  assert.equal(base,"refs/remotes/origin/main");
+  assert.equal(branches.length,5);
+  const local=branches.find(b=>b.ref==="refs/heads/feature/item");
+  const remote=branches.find(b=>b.ref==="refs/remotes/origin/feature/item");
+  assert.equal(remote.head,local.head);
+  assert.ok(local.updated>0);
+  assert.equal(local.worktree,undefined);
+  assert.equal(branches.find(b=>b.name==="linked").worktree,join(parent,"other"));
+  assert.equal(branches.find(b=>b.name==="main").worktree,root);
+  assert.equal(remote.worktree,undefined);
+  const target=branches.find(b=>b.ref===base);
+  const counts=read({action:"branchStats",root,base:target.head,heads:[local.head,target.head]}).stats;
+  assert.deepEqual(counts[local.head],{ahead:1,behind:1,files:2,add:3,delete:1});
+  assert.equal(counts[target.head].files,0);
+  const req={action:"branch",root,ref:remote.ref,head:remote.head,baseRef:base,baseHead:target.head};
+  const tree=read(req);
+  assert.equal(tree.commit,remote.head);
+  assert.equal(tree.base,"origin/main");
+  assert.deepEqual(tree.files.map(f=>f.path),["doc.md","new.txt"]);
+  assert.notEqual(scopeKey("s",tree),scopeKey("s",{...tree,ref:local.ref}));
+  assert.notEqual(scopeKey("s",tree),scopeKey("s",{root,branch:tree.branch}));
+  git("update-ref",remote.ref,"HEAD");
+  assert.match(read(req).error,/changed/);
+  const doc=show(tree,"doc.md");
+  assert.equal(doc.text,"second\n");
+  assert.match(doc.patch,/-first\n\+second/);
+  assert.match(read({...req,ref:"HEAD~1"}).error,/branch/i);
+  assert.equal(statSync(index).mtimeMs,before);
+  assert.equal(git("branch","--show-current").toString().trim(),"main");
+});
+
+
+test("branch comparisons isolate missing history, protected files and committed images",t=>{
+  const {root,git,write,call}=snapshots(t);
+  assert.deepEqual(read({action:"branches",root}),{branches:[],base:null});
+  const svg=w=>'<svg width="'+w+'" height="20"><rect width="15" height="15"/></svg>';
+  write("shape.svg",svg(23));
+  git("add",".");
+  git("commit","-qm","start");
+  const base=git("rev-parse","HEAD").toString().trim();
+  git("switch","-qc","doc");
+  write("shape.svg",svg(40));
+  write("a.md","![sample](shape.svg)\n");
+  write("b.bin",Buffer.from([0,5]));
+  symlinkSync("shape.svg",join(root,"link"));
+  git("add",".");
+  git("commit","-qm","doc");
+  const head=git("rev-parse","HEAD").toString().trim();
+  const other=git("commit-tree","HEAD^{tree}","-m","unrelated").toString().trim();
+  git("update-ref","refs/heads/another",other);
+  write("shape.svg",svg(99));
+  const stats=read({action:"branchStats",root,base,heads:[head,other]}).stats;
+  assert.equal(stats[head].partial,true);
+  assert.equal(stats[other].error,"No common ancestor");
+  const req={action:"branch",root,baseRef:"refs/heads/main",baseHead:base};
+  assert.match(read({...req,ref:"refs/heads/another",head:other}).error,/no common ancestor/);
+  const review=read({...req,ref:"refs/heads/doc",head});
+  assert.match(show(review,"link").error,/protected/);
+  const render=["#111111","#aaaaaa","#cccccc","#454545","#ddaabb"];
+  const doc=call({...review,action:"preview",file:review.files.find(f=>f.path==="a.md"),render});
+  assert.equal(doc.figures[0].width,40);
+  assert.match(feedback(review,[{path:"a.md",anchor:fileNote(),body:"review"}]),new RegExp(head));
+});
+
+test("branch picker loads on demand, reuses counts, and keeps pinned reviews separate",async()=>{
+  const space={id:"s",active:true,tabs:[]},root="/fixture",requests=[],labels=[],clicks={};
+  const branches=Array.from({length:16},(_,i)=>({name:"topic-"+i,ref:"refs/heads/topic-"+i,
+    updated:16-i,head:String(i===2 ? 1 : i),remote:false}));
+  const live={root,branch:"topic-1",files:[],folders:[]};
+  const icons=new WeakMap(),glyphs={},tips={};
+  const svg=path=>{const el=node();icons.set(el,path);return el;};
+  const node=()=>new Proxy({}, {get:(target,key,chain)=>(...args)=>{
+    if (key==="when" && args[0]) args[1](chain);
+    if (key==="child" && typeof args[0]==="string") labels.push(args[0]);
+    if (key==="child" && icons.has(args[0])) glyphs[target.id]=icons.get(args[0]);
+    if (key==="id") target.id=args[0];
+    if (key==="tooltip") tips[target.id]=args[0];
+    if (key==="on_click") clicks[target.id]=args[0];
+    return chain;
+  }});
+  const {open,cx,settle}=await panelFixture({
+    spaces:()=>[space],agents:()=>[],focused:()=>null,terminals:()=>[],panes:()=>[],
+    div:node,v_flex:node,h_flex:node,svg,Input:{new:node},settings:()=>({}),
+    exec:async(_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      requests.push(req);
+      const data={
+        scan:()=>({repositories:[{root,worktrees:[live]}],trees:[live],suggestions:[],missing:[]}),
+        branches:()=>({branches,base:branches[0].ref}),
+        branchStats:()=>({stats:Object.fromEntries(req.heads.map(head=>[head,{files:Number(head)}]))}),
+        branch:()=>({...live,ref:req.ref,commit:req.head,baseRef:req.baseRef,baseHead:req.baseHead,fork:"fork",base:"topic-0",
+          files:[{path:"a.js",old:"a.js",status:"M",stamp:[req.head]}]}),
+        preview:()=>({patch:"@@ -1 +1 @@\n-old\n+new\n"})
+      };
+      return {code:0,stdout:JSON.stringify(data[req.action]())};
+    }});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  p.mode="worktrees";
+  p.worktrees({});
+  assert.deepEqual(requests.map(r=>r.action),["scan"]);
+  clicks.branches0({},cx);
+  await settle();
+  assert.equal(p.mode,"branches");
+  assert.equal(requests[2].heads.length,11);
+  p.body({},space,cx);
+  assert.ok(labels.includes("Base: topic-0"));
+  assert.match(glyphs["branch-review-1"] || "",/chevron-right\.svg$/);
+  assert.match(tips["branch-review-1"],/without switching/i);
+  assert.match(tips["branch-review-0"],/different base/i);
+  assert.ok(!clicks["branch-review-0"]);
+  clicks["branch-next"]({},cx);
+  await settle();
+  assert.deepEqual(requests.at(-1).heads,["12","13","14","15"]);
+  clicks["branches-sort-files"]({},cx);
+  clicks["sort-0name"]({},cx);
+  const second=open();
+  assert.equal(second.branchSort.field,"files");
+  assert.equal(second.branchSort.descending,true);
+  assert.equal(second.tableSort.field,"name");
+  assert.equal(second.tableSort.descending,false);
+  assert.equal(p.branches.items[0].head,"15");
+  p.branchSearch.set_value("TOPIC-15");
+  p.branchSearch.emit("change",{},cx);
+  assert.equal(p.branches.items.length,1);
+  p.showBranches(cx,root);
+  await settle();
+  assert.equal(requests.length,4);
+  p.branchSearch.emit("submit",{},cx);
+  await settle();
+  assert.equal(p.tree.commit,"15");
+  assert.equal(requests.at(-1).commit,"15");
+  assert.equal(p.preview.patch.includes("new"),true);
+  assert.notEqual(p.scope,scopeKey("s",live));
+  assert.equal(p.command("history",cx),false);
+  assert.equal(p.command("turn",cx),false);
+  p.summary({},space,cx);
+  clicks["back-branches"]({},cx);
+  await settle();
+  assert.equal(p.branches.query,"TOPIC-15");
+  assert.equal(p.mode,"branches");
+  p.showBranches(cx,root,true);
+  await settle();
+  assert.equal(requests.filter(r=>r.action==="branches").length,2);
+  p.body({},space,cx);
+  clicks["branch-base-0"]({},cx);
+  await settle();
+  assert.equal(p.branches.base.head,"15");
+  assert.equal(requests.at(-1).base,"15");
+  p.showBranches(cx,root,true);
+  space.id="different";
+  p.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  assert.equal(p.branches,null);
+  assert.equal(p.mode,null);
+});
+
+test("local commit review stays on the selected revision, including the first commit",t=>{
+  const {root,write,git,call}=snapshots(t);
+  write("doc.md","first\n");
+  git("add",".");
+  git("commit","-qm","fixture");
+  write("doc.md","second\n");
+  git("commit","-qam","fixture");
+  write("doc.md","later\n");
+  const {commits}=call({action:"history",root});
+  assert.equal(commits.length,2);
+  for (const [i,{commit}] of commits.entries()) {
+    const revision=call({action:"commit",root,commit});
+    const {text,patch}=call({action:"preview",root,...revision,file:revision.files[0]});
+    assert.equal(text,i ? "first\n" : "second\n");
+    assert.doesNotMatch(patch,/later/);
+    if (!i) assert.match(patch,/-first\n\+second/);
+  }
+});
+
+test("search, navigation and comment shortcuts respect field focus and platform",async()=>{
+  const {keyCommand,textHits,headings}=await import("./mods/markr/model.js");
+  for (const field of ["comment","picker","search","find","patterns","base"]) {
+    for(const key of "jkc[]?nv") assert.equal(keyCommand({key},field,true),undefined);
+  }
+  for(const [key,name] of Object.entries({j:"next",k:"prev",c:"comment","[":"prevHunk","]":"nextHunk","?":"help"}))
+    assert.equal(keyCommand({key},null,true),name);
+  assert.equal(keyCommand({key:"p",modifiers:{platform:true,shift:true}},null,true),"actions");
+  assert.equal(keyCommand({key:"p",modifiers:{control:true}},null,false),"files");
+  assert.equal(keyCommand({key:"enter",modifiers:{platform:true}},"comment",true),"save");
+  assert.equal(keyCommand({key:"c",modifiers:{shift:true}},null,true),"whole");
+  assert.equal(keyCommand({key:"c"},null,true,"modifiers"),undefined);
+  assert.equal(textHits([],"aa [x]\n[x]","[X]").length,2);
+  assert.equal(textHits([{text:"a"},{text:"X."}],null,".")[0].index,1);
+  assert.deepEqual(headings("# Hello\n~~~js\n# fake\n~~~\n## Next").map(h=>h.name),["Hello","Next"]);
+});
+
+test("review state stays local and invalidates only edited files, filters never alter review totals",async()=>{
+  const {open,cx}=await panelFixture();
+  const p=open(),a={path:"a.js",stamp:["M",1]},b={path:"sub/b.g.dart",stamp:["A",2]};
+  Object.assign(p,{scope:"one",tree:{fork:"head",files:[a,b]},file:a});
+  p.toggleReviewed(cx);
+  p.file=b;
+  p.toggleReviewed(cx);
+  p.tree.files=[a,{...b,stamp:["A",3]}];
+  p.fileOptions({progress:"todo"});
+  assert.equal(p.browser().done.size,1);
+  assert.equal(p.browser().count,1);
+  p.fileOptions({patterns:"*.g.dart,generated/"});
+  assert.equal(p.browser().count,0);
+  assert.equal(p.browser().total,2);
+  p.notes=[{path:a.path},{path:b.path,resolved:true}];
+  p.fileOptions({progress:"open",flat:true,compact:true});
+  assert.deepEqual(p.browser().rows.map(r=>r.path),[a.path]);
+  assert.equal(open().filter.compact,true);
+});
+
+test("review threads keep authors, timestamps and theme colors on opposite sides in reading order",async()=>{
+  const lines=[];
+  const box=()=>new Proxy({},{
+    get:(node,k,el)=>(...args)=>{
+      if (k==="when" && args[0]) args[1](el);
+      if (k==="children") node.children=args[0];
+      if (k==="child" && typeof args[0]==="string") lines.push(args[0]);
+      if (k==="bg" || k==="border_color" || k==="text_size") node[k]=args[0];
+      if (k==="justify_end" || k==="justify_start") node.align=k;
+      if (k==="inspect") return node;
+      if (k==="child" && typeof args[0]!=="string") (node.parts??=[]).push(args[0]);
+      return el;
+    }
+  });
+  const {open}=await panelFixture({v_flex:box,h_flex:box,div:box,settings:()=>({ui_font_size:16})});
+  const p=open();
+  const note={id:"t",body:"Did this change?",created:1700000000000,
+    replies:[{author:"You",body:"Thanks",time:1700000200000}]};
+  p.mail={t:{replies:[{author:"Agent",body:"Yes",time:1700000100000}]}};
+  for (const [accent,ansi2] of [["#223344","#556677"],["#998877","#998877"]]) {
+    lines.length=0;
+    const stack=p.messages({accent,ansi2,foreground:"#ffffff"},note);
+    const rows=stack.inspect().children.map(el=>el.inspect());
+    assert.deepEqual(Array.from(rows,r=>r.align),["justify_end","justify_start","justify_end"]);
+    for (const [i,row] of rows.entries()) {
+      const bubble=row.parts[0].inspect(),color=i===1 ? ansi2 : accent;
+      assert.equal(bubble.bg.slice(0,7),color);
+      assert.equal(bubble.border_color.slice(0,7),color);
+      assert.equal(bubble.parts.at(-1).inspect().text_size,17);
+    }
+    assert.deepEqual(lines.filter(s=>!/^2023-/.test(s)),["You",note.body,"Agent","Yes","You","Thanks"]);
+    assert.equal(lines.length,9);
+  }
+});
+
+test("focused review sends shortcuts through the view, renders pickers, settings and a conversation",async()=>{
+  const keys=[],labels=[],actions=new Map(),controls=new Map();
+  let handleKey,focused=true;
+  const node=()=>new Proxy({},{
+    get:(o,k,el)=>(...args)=>{
+      if (k==="when" && args[0]) args[1](el);
+      if (k==="on_key_down" && o.id?.endsWith("-choices")) controls.get(o.id).key=key=>args[0]({key},cx);
+      else if (k==="on_key_down") handleKey=args[0];
+      if (k==="on_action") actions.set(...args);
+      if (k==="id") {o.id=args[0];controls.set(o.id,{});}
+      if (o.id && k==="on_click") controls.get(o.id).click=()=>args[0]({},cx);
+      if (o.id && k==="on_size_change") controls.get(o.id).resize=width=>args[0]({width},cx);
+      if (o.id && ["role","disabled","accessibility_label","tooltip","h","px","py","min_h","min_w"].includes(k)) controls.get(o.id)[k]=args[0];
+      if (k==="child" && typeof args[0]==="string") labels.push(args[0]);
+      return el;
+    }
+  });
+  const space={id:"s",name:"QA Studio",named:true,tabs:[],active:true};
+  const agent={space:"s",address:"t1",tab_name:"Review plan",status:"idle"};
+  const tree={root:"/sample",branch:"main",fork:"abc",base:"main",folders:[],files:
+    ["a.js","b.js"].map(path=>({path,old:path,status:"M",stamp:["M",1],add:1,delete:1}))};
+  const {open,cx,settle}=await panelFixture({
+    spaces:()=>[space],agents:()=>[agent],focused:()=>null,terminals:()=>[],panes:()=>[],
+    shared:key=>key==="space.colors"?{s:"#ffeedd"}:{},
+    settings:()=>({}),window:()=>({visible:true,active:false,platform:"macos"}),
+    theme:()=>new Proxy({},{get:()=>"#998877"}),h_flex:node,v_flex:node,div:node,svg:node,
+    Input:{new:node},Textarea:{new:node},Scrollbar:{vertical:node},Select:{new:node},Popup:{new:node},
+    v_virtual_list:(_,end,h,id,rows)=>{rows({start:0,end});return node();},
+    exec:async (_,args)=>{
+      const request=JSON.parse(args.at(-1));
+      const patch=request.file?.path==="b.js" ? (request.whitespace ? "" : "@@ -1 +1 @@\n-old\n+ old\n") :
+        "@@ -1 +1 @@\n-old\n+new\n";
+      const result=request.action==="scan" ? {trees:[tree],repositories:[],missing:[],suggestions:[]} : {patch};
+      return {code:0,stdout:JSON.stringify(result)};
+    }
+  });
+  cx.focus_handle=()=>({focus:()=>{focused=true;},is_focused:()=>focused});
+  cx.stop_propagation=()=>{};
+  cx.bind_keys=bindings=>keys.push(...bindings);
+  const p=open();
+  const draw=()=>{labels.length=0;actions.clear();controls.clear();p.render(cx);};
+  const key=(key,modifiers)=>handleKey({key,modifiers},cx);
+  p.width=1160;
+  draw();
+  await settle();
+  draw();
+  assert.ok(labels.includes("QA Studio"));
+  assert.ok(labels.some(label=>label.includes("Cmd+P")));
+  assert.equal(controls.get("next-note").disabled,true);
+  assert.ok(controls.has("browse-branches-0"));
+  for (const width of [540,810,1160]) {
+    p.width=width;
+    draw();
+    assert.ok(labels.includes("Worktrees & Branches"),"Show both destinations at "+width);
+    assert.match(controls.get("folder").accessibility_label,/Worktrees & Branches/);
+    assert.equal(controls.get("file-controls")?.accessibility_label,"Filter changed files");
+    assert.equal(controls.get("review-tools")?.accessibility_label,"Review tools");
+    assert.equal(controls.get("layer-options")?.accessibility_label,"Compare changes");
+    assert.match(controls.get("comments").accessibility_label,/comments/i);
+    assert.ok([...controls.keys()].indexOf("layer-options")<[...controls.keys()].indexOf("sort"));
+    assert.ok(labels.includes("Modified 2"));
+    assert.ok(!labels.includes("−0"));
+    assert.match(controls.get("commands").accessibility_label,/commands/i);
+    assert.match(controls.get("refresh").accessibility_label,/Refresh/);
+    for (const id of ["rounds","continuous","watch","layer-staged","layer-unstaged",
+        "progress-todo","progress-open","flat","fold","sort","status-M","next-note","commands","settings"]) {
+      assert.equal(controls.get(id)?.role,"button",id);
+      assert.ok(controls.get(id).accessibility_label,id);
+    }
+  }
+  p.fileOptions({shortcuts:"off"});
+  draw();
+  assert.ok(!labels.some(label=>label.includes("Cmd+P")));
+  p.fileOptions({shortcuts:"all"});
+  draw();
+  assert.ok(keys.length && keys.every(k=>k.context==="MarkrReview"));
+  actions.get("markr_files")({},cx);
+  draw();
+  p.picker.set_value("bj");
+  p.pick(cx);
+  await settle();
+  draw();
+  assert.equal(p.file.path,"b.js");
+  assert.ok(labels.includes("Session notes"));
+  const livePreview=p.preview;
+  space.folder="/new-working-directory";
+  draw();
+  assert.equal(p.preview,livePreview);
+  assert.equal(p.file.path,"b.js");
+  await settle();
+  draw();
+  assert.equal(p.preview,livePreview);
+  assert.ok(labels.includes("Agents"));
+  controls.get("session-notes").click();
+  draw();
+  assert.ok(p.tree.session);
+  assert.ok(!controls.has("trees"));
+  const toolWidth=controls.get("review-utilities").min_w;
+  assert.ok(toolWidth>0,"Leave room for the review action even with no open threads");
+  const first={id:"old",path:"test t1",source:{space:"s",address:"t1"},body:"Earlier",captured:1700000000000,
+    anchor:{kind:"session",label:"Session selection",quote:"Original text"}};
+  p.notes=[{...first,delivery:{status:"Sent"}}];
+  draw();
+  const backHeight=controls.get("back").h;
+  const backWidth=controls.get("back").min_w;
+  const header=controls.get("review-page-bar");
+  assert.ok(labels.includes("Review sent"));
+  assert.equal(controls.get("review-utilities").min_w,toolWidth);
+  controls.get("folder").click();
+  draw();
+  assert.ok(labels.includes("Space repositories"));
+  assert.equal(controls.get("back").h,backHeight,"Back button height changed between pages");
+  assert.ok(backWidth && controls.get("back").min_w===backWidth,"Reserve the same space before the breadcrumb divider");
+  assert.ok(header?.min_h && header.py);
+  assert.deepEqual(controls.get("review-page-bar"),header);
+  assert.ok(labels.includes("Review sent"),"Navigation must keep the review status in place");
+  assert.ok(controls.get("share").disabled);
+  controls.get("back").click();
+  draw();
+  assert.ok(!controls.get("share").disabled);
+  p.notes=[first,{...first,id:"new",body:"Most recent",captured:first.captured+60000}];
+  p.mail={old:{replies:[{author:"Agent",body:"Done now",time:first.captured+120000}]}};
+  draw();
+  assert.ok(labels.indexOf("Most recent")<labels.indexOf("Earlier"));
+  assert.ok(labels.includes("Replied"));
+  assert.ok(labels.filter(s=>/2023-11-\d\d \d\d:\d\d/.test(s)).length>=3);
+  controls.get("fold-note-old").click();
+  draw();
+  assert.ok(!labels.includes("Done now"));
+  controls.get("fold-all-notes").click();
+  draw();
+  assert.ok(labels.includes("Done now"));
+  controls.get("notes-order-trigger").click();
+  draw();
+  controls.get("notes-order-option-activity").click();
+  draw();
+  assert.ok(labels.indexOf("Earlier")<labels.indexOf("Most recent"));
+  assert.equal(open().noteSort.field,"activity");
+  assert.ok(labels.includes("Review plan"));
+  controls.get("all-replyold").click();
+  draw();
+  assert.ok(labels.includes("Done now"),"Reply must keep the previous agent message visible");
+  assert.ok(labels.indexOf("Done now") < labels.indexOf("Send to agent"));
+  assert.ok(labels.indexOf("Send to agent") < labels.indexOf("Most recent"),"Reply belongs under the selected note");
+  assert.equal(labels.filter(text=>text==="Original text").length,2,"Each note shows its quote once");
+  assert.ok(labels.includes("Cmd+Enter to send"));
+  assert.ok(controls.get("submit-note").disabled);
+  assert.ok(!controls.get("fold-note-old")?.click);
+  assert.ok(!controls.get("all-replynew")?.click);
+  p.comment.set_value("Follow up");
+  draw();
+  assert.ok(!controls.get("submit-note").disabled);
+  controls.get("cancel").click();
+  draw();
+  assert.ok(controls.has("all-replyold") && labels.includes("Done now"));
+  assert.ok(!labels.includes("Follow up"));
+  controls.get("all-replyold").click();
+  p.comment.set_value("Unsent text");
+  p.notes=p.notes.filter(n=>n.id!=="old");
+  draw();
+  assert.ok(controls.has("cancel"),"A removed thread must not hide an open draft");
+  assert.ok(!controls.get("submit-note")?.click && !controls.get("save")?.click);
+  assert.equal(p.comment.value(),"Unsent text");
+  controls.get("cancel").click();
+  p.notes.unshift(first);
+  p.notes[0].sessionTitle="Original title";
+  agent.address="t3";
+  draw();
+  assert.ok(labels.includes("Original title"));
+  agent.address="t1";
+  controls.get("back").click();
+  await settle();
+  draw();
+  assert.equal(p.file.path,"b.js");
+  controls.get("inbox").click();
+  draw();
+  assert.ok(labels.includes("Agents in this Space"));
+  assert.ok(labels.includes("Review plan"));
+  p.inbox.reviews.get(scopeKey("s",p.sessions)).notes=[first];
+  draw();
+  controls.get("agent-notes0").click();
+  draw();
+  assert.equal(p.noteAgent.address,"t1");
+  controls.get("back").click();
+  await settle();
+  draw();
+  assert.equal(p.mode,"inbox");
+  controls.get("back-inbox").click();
+  draw();
+  assert.equal(controls.get("diff-options")?.accessibility_label,"Diff display");
+  assert.ok(controls.get("whole")?.accessibility_label.includes("Shift+C"));
+  for (const width of [540,810,1160]) {
+    p.width=width;
+    draw();
+    assert.equal(controls.get("file-heading").accessibility_label,"File review");
+    assert.equal(controls.get("file-actions").accessibility_label,"File actions");
+    assert.match(controls.get("reviewed").accessibility_label,/Mark as reviewed/);
+    assert.match(controls.get("whole").accessibility_label,/whole file/);
+    assert.match(controls.get("diff-split").accessibility_label,/Side by side/);
+    assert.match(controls.get("diff-whitespace").accessibility_label,/Ignore whitespace/);
+    assert.ok(controls.has("expand-diff"));
+    const ids=[...controls.keys()];
+    assert.ok(ids.includes("code-area"));
+    assert.ok(ids.indexOf("file-heading") < ids.indexOf("code-area"));
+    assert.ok(ids.indexOf("code-area") < ids.indexOf("diff-options"));
+  }
+  const fileScrolls=[];
+  p.fileScroll.scroll_to_item=index=>fileScrolls.push(index);
+  for (const [option,enable,disable] of [
+    ["diff-split",/old and new.*columns/i,/one column/i],
+    ["diff-words",/changed words/i,/whole lines/i],
+    ["diff-syntax",/keywords/i,/code colors/i],
+    ["diff-fold",/3 or more unchanged lines/i,/expand.*unchanged lines/i],
+    ["diff-whitespace",/spaces or tabs/i,/include.*whitespace/i],
+    ["expand-diff",/20 unchanged lines/i,/3 unchanged lines/i],
+  ]) {
+    const control=()=>controls.get(option);
+    assert.match(control().tooltip,enable,option);
+    control().click();
+    await settle();
+    draw();
+    assert.match(control().tooltip,disable,option);
+    assert.ok(control().accessibility_label.includes(control().tooltip));
+    if (option==="diff-split") {
+      assert.equal(controls.has("code-x"),false,"Split columns must fit inside the viewport");
+      assert.ok(labels.includes("Original") && labels.includes("Changed"));
+      p.scroll.offset=()=>({y:0});
+      controls.get("split-diff").resize(340);
+      draw();
+      assert.ok(p.layoutRows().columns>=11,"Narrow split keeps space for code");
+      controls.get("split-diff").resize(800);
+      draw();
+      assert.ok(p.layoutRows().columns>=30);
+    }
+    if (option==="diff-whitespace") assert.ok(labels.some(text=>text.includes("Turn off Ignore whitespace")));
+    control().click();
+    await settle();
+    draw();
+    assert.match(control().tooltip,enable,option);
+    if (option==="diff-split") assert.ok(controls.has("code-x"),"Unified lines still scroll horizontally");
+  }
+  assert.deepEqual(fileScrolls,[],"Changing the diff display must keep the file list in place");
+  controls.get("diff-fold").click();
+  draw();
+  assert.match(controls.get("expand-diff").tooltip,/stay folded/);
+  controls.get("diff-fold").click();
+  draw();
+  focused=false;
+  key("j");
+  assert.equal(p.file.path,"b.js");
+  focused=true;
+  key("j");
+  await settle();
+  draw();
+  assert.equal(p.file.path,"a.js");
+  key("]");
+  assert.equal(p.rows[p.cursor].kind,"-");
+  key("c");
+  draw();
+  assert.ok(labels.includes("Local only"));
+  assert.ok(labels.includes("Cmd+Enter to save"));
+  assert.ok(!labels.includes("Cmd+Enter to send"));
+  p.comment.set_value("Was this intentional?");
+  p.typing="comment";
+  key("j");
+  assert.ok(p.edit);
+  key("enter",{platform:true});
+  p.typing=null;
+  draw();
+  assert.ok(labels.includes("Was this intentional?"));
+  assert.equal(controls.get("next-note").disabled,false);
+  const thread=p.notes[0].id;
+  const revealed=[];
+  p.repliesScroll={scroll_to_item:i=>revealed.push(i)};
+  p.mail[thread]={replies:[{author:"Agent",body:"I can change it.",time:Date.now()}]};
+  controls.get("in-reply"+thread).click();
+  draw();
+  assert.ok(labels.includes("Was this intentional?"),"Keep the discussion next to the diff while replying");
+  assert.equal(revealed.at(-1),1,"Bring the latest reply into view");
+  assert.ok(controls.has("reply-"+thread) && controls.has("code-area"));
+  assert.ok(!labels.includes("Click another line to extend"));
+  assert.ok(!controls.has("submit-note"));
+  assert.ok(!controls.get("hide-thread")?.click);
+  p.comment.set_value("A saved draft");
+  key("escape");
+  draw();
+  controls.get("in-reply"+thread).click();
+  draw();
+  assert.equal(p.comment.value(),"A saved draft","Reply resumes the draft for this discussion");
+  controls.get("cancel").click();
+  draw();
+  assert.ok(controls.has("in-reply"+thread));
+  controls.get("comments").click();
+  draw();
+  controls.get("all-reply"+thread).click();
+  draw();
+  assert.ok(controls.has("notes-list") && labels.includes("Was this intentional?"));
+  assert.ok(controls.get("save").disabled);
+  assert.equal(p.comment.value(),"","Cancel discards the draft");
+  p.comment.set_value("Follow up on the change");
+  draw();
+  controls.get("save").click();
+  draw();
+  assert.ok(controls.has("notes-list") && labels.includes("Follow up on the change"));
+  controls.get("back").click();
+  draw();
+  assert.ok(labels.includes("Mark reviewed"));
+  key("v");
+  draw();
+  assert.ok(labels.includes("Reviewed"));
+  assert.equal(p.browser().done.size,1);
+  key("n");
+  assert.equal(p.thread,p.notes[0].id);
+  actions.get("markr_find")({},cx);
+  p.find.set_value("new");
+  p.findNext(cx,0);
+  draw();
+  assert.equal(p.rows[p.cursor].text,"new");
+  key("escape");
+  key("?");
+  draw();
+  assert.ok(labels.includes("Find changed file"));
+  key("escape");
+  draw();
+  actions.get("markr_actions")({},cx);
+  p.picker.set_value("settings");
+  p.pick(cx);
+  draw();
+  assert.ok(labels.includes("Preview cache"));
+  assert.ok(labels.includes("Git-ignored files"));
+  assert.ok(labels.includes("Changed files") && labels.includes("Review") && labels.includes("Performance"));
+  assert.ok(controls.has("edit-shortcuts"));
+  controls.get("cache-trigger").click();
+  draw();
+  controls.get("cache-choices").key("down");
+  controls.get("cache-choices").key("enter");
+  assert.equal(p.filter.cache,32);
+  draw();
+  controls.get("cache-trigger").click();
+  draw();
+  controls.get("cache-choices").key("escape");
+  assert.equal(p.filter.cache,32);
+  draw();
+  controls.get("edit-shortcuts").click();
+  draw();
+  assert.ok(labels.includes("Herdr") && labels.includes("Markr"));
+  assert.ok(labels.includes("Toggle Markr"));
+  assert.ok(labels.includes("Annotate agent selection"));
+  assert.ok(!controls.has("record-save"));
+  controls.get("record-next").click();
+  draw();
+  assert.ok(labels.includes("Press a shortcut"));
+  key("k");
+  draw();
+  assert.ok(labels.some(label=>label.includes("Previous file.")));
+  assert.ok(controls.get("save-next").disabled);
+  key("x");
+  draw();
+  controls.get("save-next").click();
+  draw();
+  assert.ok(controls.has("reset-next"));
+  key("escape");
+  draw();
+  assert.ok(labels.includes("Preview cache"));
+  key("escape");
+  p.handoff(cx);
+  draw();
+  assert.ok(labels.includes(p.message));
+});
+
+test("inbox identifies the deepest checkout, explicit links, shared progress and session changes",async()=>{
+  const {agentRef,associations}=await import("./mods/markr/model.js");
+  const space={id:"s",active:true,tabs:[]};
+  const a={space:"s",tab:"tab",address:"t2",app:"a",pane:"pane",status:"working"};
+  const live=[{address:"t2",created_ms:123,foreground:{cwd:"/a/b/c"}}];
+  const context=()=>spaceContext(space,null,[],[a],live);
+  const tree={root:"/a",branch:"main",folders:[],files:[{path:"a",stamp:[1]}]};
+  const repos=[{root:"/a",worktrees:[tree,{root:"/a/b",branch:"topic"}]}];
+  let answered=false,tick;
+  const {open,cx,settle,stored}=await panelFixture({spaces:()=>[space],agents:()=>[a],terminals:()=>live,panes:()=>[],focused:()=>null,
+    window:()=>({visible:true,active:true}),
+    exec:async()=>({code:0,stdout:JSON.stringify({trees:[tree],repositories:repos,missing:[],suggestions:[],
+      threads:answered?{a:{replies:[{time:6}]}}:{}})})});
+  cx.timer.every=(_,fn)=>tick=fn;
+  const p=open();
+  p.listen=()=>{};
+  p.switchView(context(),cx);
+  await settle();
+  const link=associations(context(),repos,p.assigned)[0];
+  assert.equal(link.checkout.branch,"topic");
+  p.assigned.set(link.key,"/a");
+  p.storeLinks();
+  const source=agentRef(context().agents[0]);
+  stored.set("notes-v1:"+scopeKey("s",p.sessions),JSON.stringify([{id:"a",shared:true,source,delivery:{target:source,time:5}}]));
+  const q=open();
+  q.listen=()=>{};
+  q.switchView(context(),cx);
+  await settle();
+  q.showInbox(cx);
+  await settle();
+  const row=q.inboxRows(context())[0];
+  assert.equal(row.linked,"/a");
+  assert.equal(row.waiting,1);
+  assert.equal(row.review.done,0);
+  a.status="idle";
+  answered=true;
+  q.mailDirty = true;
+  tick(cx);
+  await settle();
+  assert.equal(q.inboxRows(context())[0].agent.status,"idle");
+  assert.equal(q.inboxRows(context())[0].waiting,0);
+  live[0].created_ms++;
+  assert.equal(q.inboxRows(context())[0].linked,undefined);
+  assert.equal(q.inboxRows(context())[0].notes.length,0);
+  assert.equal(q.matches(source,"idle"),false);
+});
+
+test("response review reads only selected rows, combines passages and file notes, and copies without submitting",async()=>{
+  const {captureQuote}=await import("./mods/markr/model.js");
+  const source={space:"s",address:"t1",tab:"tab",app:"codex"};
+  const selection={start:{row:10,col:0},end:{row:139,col:9}};
+  const calls=[];
+  const selected=captureQuote({agent:source,selection},(target,row,n)=>{
+    calls.push([target,row,n]);
+    return {total:170,rows:Array.from({length:n},()=>({cells:[{text:"A"}]}))};
+  },true);
+  assert.deepEqual(calls,[["t1",10,128],["t1",138,2]]);
+  assert.equal(selected.anchor.quote.length,259);
+  const a={...source,status:"idle"},space={id:"s",active:true,tabs:[]};
+  const tree={root:"/demo",branch:"main",base:"main",fork:"abc",files:[],folders:[]};
+  const focused=[],shared=[];
+  const {open,cx,settle,stored}=await panelFixture({spaces:()=>[space],agents:()=>[a],focused:()=>null,terminals:()=>[],panes:()=>[],
+    run:(cmd,args)=>focused.push([cmd,args.terminal]),notify(){},hc:()=>assert.fail("sent"),
+    exec:async (_,args)=>{
+      const req=JSON.parse(args.at(-1));
+      const start=shared.length;
+      if(req.share) shared.push(...req.share);
+      return {code:0,stdout:JSON.stringify({trees:[tree],repositories:[],missing:[],suggestions:[],id:"r",
+        replyMode:req.recipient===null?"cli":"skill",
+        threads:Object.fromEntries((req.share||[]).map((n,i)=>[n.id,{code:"ABCDEFGHJ"+(start+i+2),replies:[]}]))})};
+    }});
+  const p=open();
+  let copy;
+  cx.write_to_clipboard=s=>copy=s;
+  p.switchView(spaceContext(space,null,[],[a],[]),cx);
+  await settle();
+  stored.set("notes-v1:"+p.scope,JSON.stringify([{id:"file",path:"a.js",anchor:fileNote(),body:"File note"}]));
+  p.acceptCapture({...selected,id:"other",source:{...source,address:"t2"},body:"Other agent"},cx);
+  p.scan(cx,true);
+  assert.equal(p.busy,true);
+  selected.anchor.quote="# Start\n\nFirst\n\nPrivate paragraph\n\nLast";
+  p.acceptResponse({...selected,id:"text"},cx);
+  await settle();
+  assert.equal(p.response.id,"text");
+  assert.equal(p.markdown,true);
+  for (const text of ["First","Last"]) {
+    p.compose(markdownAnchor(p.preview.text,{text}),cx);
+    p.comment.set_value("Check "+text);
+    p.finish(true,cx);
+  }
+  p.handoff(cx);
+  assert.equal(p.included.size,2);
+  assert.equal(p.recipient.address,"t1");
+  p.included.add("file");
+  p.prepare();
+  p.send(cx,"focus");
+  await settle();
+  assert.match(copy,/Check First[\s\S]*Check Last[\s\S]*File note/);
+  assert.deepEqual([...copy.matchAll(/markr reply ([A-Z2-9]{10})/g)].map(m=>m[1]),
+    ["ABCDEFGHJ2","ABCDEFGHJ3","ABCDEFGHJ4"]);
+  assert.doesNotMatch(copy,/Other agent|Private paragraph/);
+  assert.doesNotMatch(JSON.stringify(shared),/Private paragraph/);
+  assert.deepEqual(focused,[["agent.focus","t1"]]);
+});
+
+test("a reply draft follows its thread across Spaces and cannot go to a closed thread",async()=>{
+  const {open,cx,stored}=await panelFixture();
+  const p=open();
+  p.space="s";
+  p.selectTree(p.sessions,cx);
+  const scope=p.scope;
+  const n={id:"one",path:"codex t1",source:{space:"s",address:"t1"},body:"Question",
+    anchor:{kind:"session",label:"Session selection",quote:"Original text"}};
+  p.acceptCapture(n,cx);
+  p.compose(n.anchor,cx,{path:n.path,anchor:n.anchor,source:n.source,replyTo:n.id});
+  p.comment.set_value("My follow-up");
+  p.space="other";
+  p.selectTree(p.sessions,cx);
+  assert.ok(!p.edit);
+  p.space="s";
+  p.selectTree(p.sessions,cx);
+  assert.equal(p.edit.replyTo,n.id);
+  assert.equal(p.comment.value(),"My follow-up");
+  p.notes[0].resolved=true;
+  p.submitComment(cx);
+  assert.equal(p.comment.value(),"My follow-up");
+  assert.ok(!p.notes[0].replies);
+  assert.match(p.error,/closed|resolved/i);
+  assert.ok(stored.has("draft:"+scope));
+  p.finish(false,cx);
+  assert.ok(!stored.has("draft:"+scope));
+});
+
+test("a new panel restores only its own draft and clears storage after cancel",async()=>{
+  const {open,cx,stored}=await panelFixture();
+  const tree={root:"/a",branch:"main",fork:"abc",files:[]};
+  const p=open();
+  p.space="s";
+  p.selectTree(tree,cx);
+  p.file={path:"a.js"};
+  p.compose(fileNote(),cx);
+  p.comment.set_value("local only");
+  p.comment.emit("change",{},cx);
+  const q=open();
+  q.space="other";
+  q.selectTree(tree,cx);
+  assert.equal(q.drafts.size,0);
+  q.space="s";
+  q.selectTree(tree,cx);
+  q.resumeDraft(cx);
+  assert.equal(q.comment.value(),"local only");
+  assert.equal(q.outgoing().length,0);
+  q.finish(false,cx);
+  assert.ok(!stored.has("draft:"+p.scope));
+});
+
+test("a new panel restores Markdown drafts in their original review mode",async()=>{
+  const text="# Plan\n\nReview this paragraph.\n";
+  const patch="@@ -1 +1 @@\n-Old plan\n+New plan\n";
+  const {open,cx,settle}=await panelFixture({
+    theme:()=>({surface:"#000",foreground:"#eee",muted:"#ccc",raised:"#111",accent:"#def"}),
+    exec:async (_,args)=>({code:0,stdout:JSON.stringify(JSON.parse(args.at(-1)).render ? {text,patch} : {patch})})
+  });
+  const file={path:"plan.md",status:"M",stamp:["M",1]};
+  const tree={root:"/sample",branch:"main",fork:"abc",files:[file]};
+  const visit=(space,version=tree)=>{
+    const panel=open();
+    panel.space=space;
+    panel.selectTree(version,cx);
+    return panel;
+  };
+  const p=visit("preview");
+  p.open(file,cx,true);
+  await settle();
+  p.compose(markdownAnchor(p.preview.text,{text:"Review this paragraph."}),cx);
+  p.comment.set_value("Preview draft");
+  p.comment.emit("change",{},cx);
+
+  const revised={...tree,files:[{...file,stamp:["M",2]}]};
+  const q=visit("preview",revised);
+  await settle();
+  assert.equal(q.markdown,true);
+  assert.equal(q.edit.anchor.quote,"Review this paragraph.");
+  assert.equal(q.comment.value(),"Preview draft");
+  assert.equal(q.draftChanged,true);
+  q.finish(false,cx);
+  q.compose(fileNote(),cx);
+  q.comment.set_value("Whole file in Preview");
+  q.comment.emit("change",{},cx);
+  const whole=visit("preview",revised);
+  await settle();
+  assert.equal(whole.markdown,true);
+  assert.equal(whole.comment.value(),"Whole file in Preview");
+
+  const d=visit("diff");
+  d.open(file,cx,false);
+  await settle();
+  d.chooseLine(d.rows.findIndex(row=>row.kind==="+"),cx);
+  d.comment.set_value("Diff draft");
+  d.comment.emit("change",{},cx);
+  const restored=visit("diff");
+  await settle();
+  assert.equal(restored.markdown,false);
+  assert.equal(restored.edit.anchor.kind,"lines");
+  assert.equal(restored.comment.value(),"Diff draft");
+  assert.equal(restored.draftChanged,false);
+});
+
+test("split view wraps both sides without moving anchors onto blank padding",async()=>{
+  const {diffLayout,fragments,displayRuns}=await import("./mods/markr/model.js");
+  const before="const old = 123456789;",after="const x = 1;";
+  const rows=diffRows({patch:"@@ -1,2 +1,3 @@\n-"+before+"\n+"+after+"\n+added\n end\n"});
+  const {view,positions,wraps}=diffLayout(rows,true,false,-1,12);
+  assert.equal(positions.get(2),1);
+  assert.equal(positions.get(3),3);
+  assert.equal(view[2].left,1);
+  assert.equal(view[2].right,null);
+  assert.equal(view[3].left,null);
+  assert.equal(view[3].right,3);
+  const runs=fragments(before,after,true);
+  const pieces=view.filter(pair=>pair.left===1).flatMap(pair=>displayRuns(runs,wraps.get(1),pair.part));
+  assert.equal(pieces.map(run=>run.text).join(""),before);
+  assert.ok(pieces.at(-2).changed);
+  const {open,cx}=await panelFixture();
+  const p=open();
+  p.tree={};p.file={path:"a"};p.rows=rows;
+  p.diffClick(view[2],true,cx);
+  assert.ok(!p.edit);
+  p.diffClick(view[2],false,cx);
+  assert.equal(p.edit.anchor.side,"old");
+  assert.equal(p.edit.anchor.from,1);
+  assert.equal(p.edit.anchor.quote,before);
+  p.finish(false,cx);
+  p.filter.split=true;
+  const end=view.at(-1), active=[{a:{side:"new",from:3,to:3},n:{id:"other"}}];
+  p.diffClick(end,false,cx,active);
+  assert.equal(p.edit?.anchor.side,"old");
+  assert.equal(p.edit.anchor.from,2);
+  p.finish(false,cx);
+  p.diffClick(end,true,cx,active);
+  assert.equal(p.thread,"other");
+});
+
+test("split view wraps at spaces and keeps wide characters, tabs and joined emoji intact",async()=>{
+  const {diffLayout,codeText,displayRuns}=await import("./mods/markr/model.js");
+  const text=["class Markr extends View", "a\tb", "abc東👨‍💻de\u0301f", "aaaaaaa", "a".repeat(4000)];
+  const rows=text.map(text=>({kind:" ",text}));
+  const lines=(i,columns)=>{
+    const {view,wraps}=diffLayout(rows,true,false,-1,columns);
+    return view.filter(p=>p.left===i).map(p=>{
+      assert.equal(p.right,p.left);
+      return displayRuns([{text:codeText(text[i])}],wraps.get(i),p.part)[0].text;
+    });
+  };
+  assert.deepEqual(lines(0,21),["class Markr extends ","View"]);
+  assert.deepEqual(lines(1,5),["a    ","b"]);
+  assert.deepEqual(lines(2,4),["abc","東👨‍💻","de\u0301f"]);
+  assert.deepEqual(lines(3,3),["aaa","aaa","a"]);
+  assert.equal(lines(4,40).join(""),"a".repeat(3600)+"...");
+  assert.equal(diffLayout(rows,false,false,-1,4).view.length,rows.length);
+});
+
+test("split view preserves source lines, word spans and hidden context on navigation",async()=>{
+  const {diffLayout,fragments}=await import("./mods/markr/model.js");
+  const rows=diffRows({patch:"@@ -1,4 +1,5 @@\n a\n b\n c\n-const x = 1;\n+const x = 2;\n+added\n"});
+  const split=diffLayout(rows,true,true);
+  assert.equal(split.view[1].gap,3);
+  assert.equal(split.view[2].left,4);
+  assert.equal(split.view[2].right,5);
+  assert.equal(split.positions.get(5),2);
+  assert.equal(split.view[3].left,null);
+  assert.equal(diffLayout(rows,true,true,2).positions.get(2),2);
+  const runs=fragments(rows[4].text,rows[5].text,true);
+  assert.equal(runs.map(s=>s.text).join(""),"const x = 1;");
+  assert.equal(runs[0].color,"ansi5");
+  assert.deepEqual(runs.filter(s=>s.changed).map(s=>s.text),["1"]);
+  const {open,cx}=await panelFixture();
+  const p=open();
+  p.tree={};p.file={path:"a"};p.rows=rows;
+  p.diffClick(split.view[2],false,cx);
+  assert.equal(p.edit.anchor.side,"old");
+  p.finish(false,cx);
+  p.diffClick(split.view[2],true,cx);
+  assert.equal(p.edit.anchor.side,"new");
+  assert.equal(p.edit.anchor.from,4);
+});
+
+test("index, tracked working edits and arbitrary commit pairs never mix content or write Git",t=>{
+  const {root,git,write}=fixture(t);
+  write("demo.md","one\n");
+  git("add",".");git("commit","-qm","first");
+  const from=git("rev-parse","HEAD").toString().trim();
+  write("demo.md","two\n");
+  git("commit","-qam","second");
+  const to=git("rev-parse","HEAD").toString().trim();
+  write("demo.md","three\n");
+  git("add","demo.md");
+  write("demo.md","  three\n");
+  write("other","untracked");
+  const before=git("ls-files","-s");
+  const layer=name=>read({action:"layer",root,layer:name,branch:"main",head:to});
+  const staged=layer("staged"),working=layer("unstaged");
+  assert.notEqual(scopeKey("s",staged),scopeKey("s",working));
+  assert.equal(working.files.length,1);
+  assert.equal(show(staged,"demo.md").text,"three\n");
+  assert.match(show(staged,"demo.md").patch,/-two\n\+three/);
+  assert.match(show(working,"demo.md").patch,/-three\n\+  three/);
+  assert.equal(show({...working,whitespace:true},"demo.md").patch,"");
+  const pair=read({action:"range",root,from,to});
+  assert.equal(show(pair,"demo.md").text,"two\n");
+  assert.match(show(pair,"demo.md").patch,/-one\n\+two/);
+  assert.ok(read({action:"range",root,from:"--help",to}).error);
+  assert.deepEqual(git("ls-files","-s"),before);
+  git("add","demo.md");
+  assert.ok(show(staged,"demo.md").error);
+});
+
+test("image review compares committed SVGs with local or staged copies and refuses unsafe assets",t=>{
+  const {root,git,write,call}=snapshots(t);
+  const icon=w=>'<svg width="'+w+'" height="8" xmlns="http://www.w3.org/2000/svg"><rect width="8" height="8"/></svg>';
+  write("demo.svg",icon(8));
+  git("add",".");git("commit","-qm","first");
+  write("demo.svg",icon(9));git("add","demo.svg");
+  write("demo.svg",icon(10));
+  const tree=scan([root])[0];
+  const images=view=>call({action:"images",...view,file:view.files[0]});
+  const data=images(tree);
+  assert.equal(data.before.width,8);
+  assert.equal(data.after.width,10);
+  const staged=read({action:"layer",root,head:tree.head,branch:"main",layer:"staged"});
+  assert.equal(images(staged).after.width,9);
+  write("demo.svg",icon(10).replace("<rect","<script/><rect"));
+  assert.ok(images(tree).after.error);
+});
+
+test("continuous review honors filters and patch files stay isolated from the checkout",async t=>{
+  const {root,git,write,parent}=fixture(t);
+  write("keep","old\n");git("add",".");git("commit","-qm","fixture");
+  write("keep","new\n");
+  write("hidden","skipped\n");write("more","added\n");
+  const path=join(parent,"sample.diff");
+  const diff=git("diff").toString();
+  writeFileSync(path,diff);
+  const space={id:"s",folder:root,active:true,tabs:[]};
+  const {open,cx,settle,requests}=await panelFixture({spaces:()=>[space],agents:()=>[],focused:()=>null,
+    pickFiles:async()=>[path],terminals:()=>[],panes:()=>[]});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  p.fileOptions({patterns:"hidden"});
+  p.continuous(cx);
+  await settle();
+  assert.equal(p.stream.files.length,2);
+  assert.ok(p.stream.rows.some(r=>r.kind==="+" && r.text==="new"));
+  assert.ok(p.stream.rows.some(r=>r.file.path==="more"));
+  assert.equal(requests.filter(r=>r.action==="sequence").length,1);
+  p.mode=null;
+  p.command("patch",cx);
+  await settle();
+  assert.equal(p.tree.patch,true);
+  assert.ok(p.rows.some(r=>r.kind==="-" && r.text==="old"));
+  const stamp=p.file.stamp;
+  writeFileSync(path,"bad");
+  assert.ok(read({action:"patch",path,stamp}).error);
+  assert.equal(git("diff").toString(),diff);
+  assert.ok(read({action:"sequence",files:Array(9).fill({})}).error);
+});
+
+test("GitHub is explicit, pins both commits, checks for drift and posts only the selected text once",async t=>{
+  const {root,git,write}=fixture(t);
+  write("demo","old");git("add",".");git("commit","-qm","first");
+  const baseRefOid=git("rev-parse","HEAD").toString().trim();
+  write("demo","new");git("commit","-qam","second");
+  const headRefOid=git("rev-parse","HEAD").toString().trim();
+  const space={id:"s",folder:root,active:true,tabs:[]},calls=[];
+  const pr={number:1,url:"https://github.com/example/sample/pull/1",headRefName:"topic",baseRefName:"main",headRefOid,baseRefOid};
+  let changed=true;
+  const {open,cx,settle}=await panelFixture({spaces:()=>[space],agents:()=>[],focused:()=>null,
+    terminals:()=>[],panes:()=>[],exec:async(cmd,args)=>{
+      if(cmd==="python3") return {code:0,stdout:JSON.stringify(read(JSON.parse(args.at(-1))))};
+      assert.equal(cmd,"gh");
+      calls.push(args);
+      return {code:0,stdout:JSON.stringify(args[1]==="list"?[pr]:changed?{...pr,headRefOid:"other"}:pr)};
+    }});
+  const p=open();
+  p.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  assert.equal(calls.length,0);
+  p.listPulls(cx,root);
+  await settle();
+  assert.equal(p.pulls.items.length,1);
+  p.compareCommit(null,cx,{root,action:"pull",url:pr.url,base:"main",name:"topic",from:baseRefOid,to:headRefOid});
+  await settle();
+  assert.equal(p.tree.commit,headRefOid);
+  for (const body of ["Share this","Private"]) {
+    p.compose(fileNote(),cx);
+    p.comment.set_value(body);
+    p.finish(true,cx);
+  }
+  p.previewPost();
+  assert.equal(p.postText(p.post),"");
+  p.post.selected.add(p.notes[0].id);
+  p.submitPost(cx);
+  await settle();
+  assert.match(p.post.error,/changed/);
+  assert.deepEqual(calls.map(c=>c[1]),["list","view"]);
+  changed=false;
+  p.submitPost(cx);
+  p.submitPost(cx);
+  await settle();
+  p.submitPost(cx);
+  assert.equal(p.post.done,true);
+  assert.equal(calls.length,4);
+  assert.deepEqual([...calls.at(-1)],["pr","review",pr.url,"--comment","--body","demo (Whole file)\nShare this"]);
+});
+
+test("snapshot diffs keep Git line numbers when a line contains Unicode separators",t=>{
+  const {root,git,write,call}=snapshots(t);
+  write("demo","base\nnext\n");
+  git("add","demo");git("commit","-qm","fixture");
+  write("demo","before\u2028+first\nnext\n");
+  const tree=scan([root])[0];
+  const snap=call({action:"snapshot",...tree});
+  write("demo","after\u2028+second\nnext\n");
+  const req={...tree,checkpoint:snap.id};
+  const delta=call({action:"compare",...req});
+  assert.deepEqual([delta.files[0].add,delta.files[0].delete],[1,1]);
+  const preview=call({action:"preview",...req,...delta,file:delta.files[0]});
+  assert.equal(preview.patch,"--- \n+++ \n@@ -1,2 +1,2 @@\n-before\u2028+first\n+after\u2028+second\n next\n");
+});
+
+test("Git review refuses executable filters for working files but still shows staged changes",t=>{
+  const {root,git,write,parent}=fixture(t);
+  write(".gitattributes","demo.md filter=fixture\n");
+  write("demo.md","original\n");
+  git("add",".");git("commit","-qm","fixture");
+  write("demo.md","staged\n");git("add","demo.md");
+  write("demo.md","working copy\n");
+  const before=scan([root])[0];
+  const config=join(parent,"filters");
+  git("config","--file",config,"filter.fixture.clean","false");
+  git("config","--file",config,"filter.fixture.required","true");
+  git("config","include.path",config);
+  const error=/executable Git filters/;
+  assert.match(scan([root])[0].error,error);
+  assert.match(show(before,"demo.md").error,error);
+  assert.match(read({action:"layer",...before,layer:"unstaged"}).error,error);
+  const staged=read({action:"layer",...before,layer:"staged"});
+  assert.equal(show(staged,"demo.md").text,"staged\n");
+});
+
+test("rendering a new figure does not evict a figure used in the same preview",async t=>{
+  const {root,write,call,parent}=snapshots(t);
+  const {readdirSync,utimesSync}=await import("node:fs");
+  const render=["#ffffff","#000000","#111111","#222222","#333333"];
+  const icon=w=>`<svg width="${w}" height="8"><rect width="8" height="8"/></svg>`;
+  const path="demo.md";
+  const preview=()=>call({action:"preview",root,plan:true,file:{path,old:path},render});
+  write(path,icon(8)+"\n");
+  const asset=preview().figures[0].asset.split("/").at(-1);
+  const cache=join(parent,"markr-images");
+  utimesSync(join(cache,asset),1,1);
+  for(let i=0;i<95;i++) writeFileSync(join(cache,i.toString(16).padStart(64,"0")+".svg"),icon(9));
+  write(path,icon(8)+"\n"+icon(10)+"\n");
+  const figures=preview().figures;
+  const cached=readdirSync(cache);
+  assert.equal(figures.length,2);
+  assert.equal(cached.length,96);
+  for(const figure of figures) assert.ok(cached.includes(figure.asset.split("/").at(-1)));
+});
+
+test("working review allows unused local and inherited global Git filters",t=>{
+  const {root,git,write,parent}=fixture(t);
+  write(".gitattributes","*.asset filter=unused\ndemo.md filter=global\n");
+  write("demo.md","original\n");
+  git("add",".");git("commit","-qm","fixture");
+  git("config","filter.unused.clean","false");
+  git("config","filter.unused.required","true");
+  const global=join(parent,"global-config");
+  git("config","--file",global,"filter.global.clean","false");
+  git("config","--file",global,"filter.global.required","true");
+  write("untracked.asset","not in the index\n");
+  write("demo.md","working copy\n");
+  const readWithGlobal=req=>JSON.parse(execFileSync("python3",["-I","-B",script,JSON.stringify(req)],{
+    encoding:"utf8",env:{...process.env,GIT_CONFIG_GLOBAL:global}
+  }));
+  const tree=readWithGlobal({action:"scan",folders:[root],bases:[]}).trees[0];
+  assert.equal(tree.error,undefined);
+  const file=tree.files.find(f=>f.path==="demo.md");
+  assert.equal(readWithGlobal({action:"preview",...tree,file}).text,"working copy\n");
+});
+
+test("worktree management requires confirmation, preserves branches, and refuses dirty or unmerged folders",t=>{
+  const {root,git,write,parent}=fixture(t);
+  write("demo","base");write(".gitignore","cache/");
+  git("add",".");git("commit","-qm","fixture");
+  const head=git("rev-parse","HEAD").toString().trim();
+  const target=join(parent,"new-folder");
+  const add={action:"createWorktree",root,head,ref:"refs/heads/main",name:"topic",target};
+  assert.ok(read(add).error);
+  assert.ok(read({...add,confirmed:target}).ok);
+  const remove={action:"removeWorktree",root,head,name:"topic",target,confirmed:target};
+  assert.ok(read({...remove,target:root,confirmed:root}).error);
+  mkdirSync(join(target,"cache"));
+  writeFileSync(join(target,"cache","important"),"local");
+  assert.match(read(remove).error,/ignored/);
+  rmSync(join(target,"cache","important"));
+  writeFileSync(join(target,"local"),"untracked");
+  assert.match(read(remove).error,/untracked/);
+  rmSync(join(target,"local"));
+  for (const flag of ["assume-unchanged","skip-worktree"]) {
+    git("-C",target,"update-index","--"+flag,"demo");
+    assert.match(read(remove).error,/index flags/);
+    git("-C",target,"update-index","--no-"+flag,"demo");
+  }
+  assert.ok(read(remove).ok);
+  assert.equal(git("rev-parse","refs/heads/topic").toString().trim(),head);
+  assert.ok(read({...add,ref:"refs/heads/topic",confirmed:target}).ok);
+  writeFileSync(join(target,"demo"),"edited");
+  assert.ok(read(remove).error);
+  git("-C",target,"commit","-qam","change");
+  const unmerged=git("-C",target,"rev-parse","HEAD").toString().trim();
+  assert.ok(read(remove).error);
+  assert.match(read({...remove,head:unmerged}).error,/Merge it first/);
+  assert.equal(git("rev-parse","HEAD").toString().trim(),head);
+});
+
+test("recorded panel shortcuts replace defaults and stay out of text input",async()=>{
+  const {keyCommand,shortcutKey,shortcutLabel}=await import("./mods/markr/model.js");
+  const map={files:"cmd-shift-g",next:"f6",prev:"",outline:"alt-shift-o"};
+  const event={key:"g",modifiers:{shift:true,platform:true}};
+  assert.equal(keyCommand(event,null,true,"all",map),"files");
+  assert.equal(keyCommand({key:"p",modifiers:{platform:true}},null,true,"all",map),undefined);
+  assert.equal(keyCommand({key:"j"},null,true,"all",map),undefined);
+  assert.equal(keyCommand({key:"k"},null,true,"all",map),undefined);
+  assert.equal(keyCommand({key:"f6"},null,true,"all",map),"next");
+  assert.equal(keyCommand({key:"o",modifiers:{alt:true,shift:true}},null,true,"modifiers",map),"outline");
+  for (const field of ["picker","patterns","comment","search","field"])
+    assert.equal(keyCommand(event,field,true,"all",map),undefined);
+  assert.equal(keyCommand(event,null,true,"off",map),undefined);
+  assert.equal(keyCommand({key:"enter",modifiers:{platform:true}},"comment",true,"off",map),"save");
+  assert.equal(keyCommand({key:"v",is_held:true},null,true,"all",map),undefined);
+  assert.equal(shortcutKey(event),"cmd-shift-g");
+  assert.equal(shortcutLabel("files",true,map),"Cmd+Shift+G");
+  assert.equal(shortcutLabel("files",false,{}),"Ctrl+P");
+  assert.equal(shortcutLabel("prev",true,map),"");
+  assert.equal(keyCommand({key:"/",key_char:"?",modifiers:{shift:true}},null,true),"help");
+});
+
+test("Markr records, cancels and restores shortcuts without double dispatch or host collisions",async()=>{
+  const keys=[{section:"global",keys:"cmd-w",action:"tab.close"},{section:"terminal",keys:"cmd-shift-a",action:"markr.annotate"}];
+  const {open,cx}=await panelFixture({window:()=>({platform:"macos"}),keys:()=>keys});
+  let down,stops=0;
+  const actions=new Map();
+  const view={track_focus(){return this;},on_key_down(f){down=f;},key_context(){},on_action(k,f){actions.set(k,f);}};
+  cx.focus_handle=()=>({focus(){},is_focused:()=>true});
+  cx.stop_propagation=()=>stops++;
+  cx.bind_keys=()=>{};
+  const p=open();
+  p.command("settings",cx);
+  p.keys(view);
+  const type=(key,modifiers={},is_held=false)=>down({key,modifiers,is_held},cx);
+  const start=(id)=>p.startRecording(id);
+  start("settings");
+  type("j");
+  assert.match(p.recording.error,/Next file/);
+  type("w",{platform:true});
+  assert.match(p.recording.error,/Herdr/);
+  type("a",{platform:true,shift:true});
+  assert.match(p.recording.error,/Herdr/);
+  type("escape");
+  assert.equal(p.tool,"settings");
+  assert.ok(!p.recording);
+  start("settings");
+  type("x",{},true);
+  assert.ok(!p.recording.key);
+  type("x");
+  assert.equal(p.recording.key,"x");
+  assert.equal(p.shortcut("settings"),"");
+  p.saveRecording(cx);
+  assert.equal(stops,6);
+  assert.equal(p.shortcut("settings"),"X");
+  assert.ok(!p.recording);
+  const reopened=open();
+  reopened.keys(view);
+  type("x");
+  assert.equal(reopened.tool,"settings");
+  reopened.startRecording("files");
+  type("g",{platform:true});
+  reopened.saveRecording(cx);
+  reopened.dismiss(cx);
+  reopened.tree={files:[]};
+  reopened.keys(view);
+  actions.get("markr_files")?.({},cx);
+  assert.ok(!reopened.tool);
+  type("p",{platform:true});
+  assert.ok(!reopened.tool);
+  type("g",{platform:true});
+  assert.equal(reopened.tool,"files");
+  reopened.dismiss(cx);
+  reopened.command("help",cx);
+  assert.equal(reopened.choices().find(o=>o.id==="files").key,"Cmd+G");
+  reopened.dismiss(cx);
+  reopened.command("settings",cx);
+  reopened.startRecording("files","");
+  reopened.saveRecording(cx);
+  assert.equal(open().shortcut("files"),"");
+  reopened.startRecording("files","cmd-p");
+  reopened.saveRecording(cx);
+  assert.equal(open().shortcut("files"),"Cmd+P");
+});
+
+test("Herdr shortcuts need explicit save, preserve other keys and refuse stale writes",async()=>{
+  let content=JSON.stringify({global:{"cmd-w":"tab.close"},terminal:{"cmd-shift-a":"markr.annotate"},
+    "mod:example":{"ctrl-alt-k":"command"}},null,2)+"\n";
+  const original=content;
+  let writes=0;
+  const {open,cx,settle}=await panelFixture({window:()=>({platform:"macos"}),keys:()=>[],
+    readTextFile:async path=>{assert.equal(path,"/sample/keys.json");return content;},
+    writeTextFile:async (path,next,expected)=>{
+      assert.equal(path,"/sample/keys.json");
+      if (content!==expected) throw Error("changed");
+      writes++;
+      content=next;
+    }});
+  cx.focus_handle=()=>({focus(){}});
+  const p=open();
+  p.command("settings",cx);
+  p.openShortcuts(cx);
+  await settle();
+  assert.equal(p.hostKeys.annotate,"cmd-shift-a");
+  assert.equal(p.hostKeys.toggle,"");
+  for (const key of ["a","ctrl-c","cmd-w","alt-ctrl-k","cmd-shift-a","cmd-p","cmd-enter"]) {
+    p.startRecording("toggle",key);
+    assert.ok(p.recording.error,key);
+    p.saveRecording(cx);
+  }
+  p.startRecording("toggle","cmd-shift-r");
+  assert.equal(content,original);
+  p.saveRecording(cx);
+  await settle();
+  assert.equal(writes,1);
+  assert.deepEqual(JSON.parse(content),{...JSON.parse(original),global:{"cmd-w":"tab.close","cmd-shift-r":"mod.open:markr"}});
+  p.startRecording("toggle","");
+  p.saveRecording(cx);
+  await settle();
+  assert.equal(content,original);
+  p.startRecording("annotate","cmd-shift-b");
+  content=original+" ";
+  p.saveRecording(cx);
+  await settle();
+  assert.match(p.recording.error,/changed|reload/i);
+  assert.equal(content,original+" ");
+});
+
+test("opening Markr from Herdr toggles a matching review stack in both directions",async()=>{
+  let active="main";
+  const selected=[],closed=[];
+  const {open,cx}=await panelFixture({props:()=>({overlay:"dialog"}),
+    layout:()=>({id:"review-body",type:"stack",active,children:[{id:"main"},
+      {id:"review",content:{mod:"markr",props:{role:"panel"}}}]}),
+    run:(name,args)=>{assert.equal(name,"layout.select");selected.push(args.child);},
+    closeOverlay:id=>closed.push(id)});
+  cx.timer.after=(_,f)=>f();
+  open();
+  active="review";
+  open();
+  assert.deepEqual(selected,["review","main"]);
+  assert.deepEqual(closed,["dialog","dialog"]);
+});
+
+test("Herdr shortcuts keep other sections, formatting and typed arguments intact",async()=>{
+  const terminal='"terminal": {"cmd-shift-a": "markr.annotate", "ctrl-a": "terminal"}';
+  const original='{\r\n\t"global": {"cmd-w": "tab.close"},\r\n\t'+terminal+'\r\n}';
+  let text=original;
+  const {open,cx,settle}=await panelFixture({window:()=>({platform:"macos"}),
+    readTextFile:async()=>text,writeTextFile:async (_,v)=>{text=v;}});
+  cx.focus_handle=()=>({focus(){}});
+  const p=open();
+  p.command("settings",cx);
+  p.openShortcuts(cx);
+  await settle();
+  p.startRecording("annotate","cmd-shift-y");
+  p.saveRecording(cx);
+  await settle();
+  assert.equal(text,original.replace("cmd-shift-a","cmd-shift-y"));
+  const type='{"command":"mod.open", "args":{"name":"markr"}}';
+  text=text.replace('"cmd-w": "tab.close"','"cmd-alt-v": '+type);
+  const old=text;
+  p.openShortcuts(cx);
+  await settle();
+  p.startRecording("toggle","cmd-shift-r");
+  p.saveRecording(cx);
+  await settle();
+  assert.equal(text,old.replace("cmd-alt-v","cmd-shift-r"));
+});
+
+test("host shortcut edits reject duplicate keys and handle escaped and nested action data",async()=>{
+  const {editHostKey}=await import("./mods/markr/model.js");
+  const typed={command:"layout.set",args:{layout:{children:[{id:'}, "key"'}]}}};
+  for (const data of [{global:{a:typed,b:2}},{global:{}},{terminal:{a:typed}}]) {
+    const source=JSON.stringify(data,null,2);
+    const v=editHostKey(source,"global","","cmd-shift-r","mod.open:markr");
+    assert.deepEqual(JSON.parse(v).global,{...data.global,"cmd-shift-r":"mod.open:markr"});
+    assert.deepEqual(JSON.parse(editHostKey(v,"global","cmd-shift-r","","")).global,data.global || {});
+  }
+  assert.throws(()=>editHostKey('{"global":{"cmd-a":"one","cmd-a":"two"}}',"global","","cmd-shift-r","mod.open:markr"));
+  const text='{"global":{"cmd-r":"mod.open:markr","b":"keep"}}';
+  assert.equal(editHostKey(text,"global","cmd-r","",""),'{"global":{"b":"keep"}}');
+});
+
+test("agent handoff excludes resolved comments", () => {
+  const note = { path:"plan.md", anchor:fileNote(), body:"Review item" };
+  const text = feedback({root:"repo",branch:"topic",base:"main",fork:"abc"},
+    [note, {...note, body:"closed", resolved:true}]);
+  assert.match(text, /Whole file/);
+  assert.match(text, /Review item/);
+  assert.doesNotMatch(text, /closed/);
+});
+
+test("comment lifecycle, moved selection and handoff without a live terminal", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const model = await import("./mods/markr/model.js");
+  const source = readFileSync(new URL("./mods/markr/main.js", import.meta.url), "utf8");
+  const saved = new Map(), sent = [];
+  let active = "s", status = "idle";
+  const host = {
+    ...model, View: class {}, spaces: () => [{ id:active, active:true, tabs:[] }],
+    agents: () => [{ space:"s", address:"t1", tab:"tab", status, app:"app" }],
+    focused: () => null, panes: () => [], terminals: () => [],
+    appHome:()=>"/sample",window:()=>({visible:true}),
+    exec: async (cmd,args) => {
+      const input = JSON.parse(args.at(-1));
+      assert.equal(input.action, "threads");
+      return {code:0,stdout:JSON.stringify({replyMode:"cli",threads:{[input.share[0].id]:{key:"fake",code:"K7M9T89YZZ",replies:[]}}})};
+    },
+    localStorage: { getItem:k => saved.get(k), setItem:(k,v) => saved.set(k,v) },
+    hc: async args => { sent.push(args); return {code:0}; }
+  };
+  const Panel = runInNewContext(source.slice(source.indexOf("const node =")).replace("export default class", "class") + "\nMarkr", host);
+  let pending;
+  const cx = {notify(){}, timer:{after(){}},spawn:fn=>pending=fn(cx)};
+  const panel = new Panel();
+  const tree = {root:"/sample",branch:"a",fork:"abc",base:"main"};
+  const file = {path:"plan.md"};
+  const comment = { blur(){}, value:()=>"Suggest B",set_value(){} };
+  const text = "a\nb\nc";
+  Object.assign(panel, {file, tree, scope:scopeKey("s",tree), key:JSON.stringify(["s",null,[]]),
+    drafts:new Map(),expanded:new Set(),foldedNotes:new Set(),notes:[],noteInput:comment,preview:{text:"line\n"+text}});
+  panel.compose(markdownAnchor(text, {text:"b"}), cx);
+  panel.finish(true);
+  assert.equal(panel.notes.length,1);
+  assert.equal(JSON.parse([...saved.values()][0])[0].body,"Suggest B");
+  assert.ok(panel.notes[0].created);
+  panel.foldedNotes.add(panel.notes[0].id);
+  panel.openThread(panel.notes[0].id);
+  assert.equal(panel.foldedNotes.size,0);
+  panel.handoff(cx);
+  assert.match(panel.message,/new L3/);
+  panel.preview.text = "other";
+  panel.handoff(cx);
+  assert.match(panel.message,/original selection changed/);
+  assert.equal(sent.length,0);
+  panel.recipient = host.agents()[0];
+  active = "other";
+  panel.send(cx);
+  active = "s"; status = "working";
+  panel.send(cx);
+  assert.equal(sent.length,0);
+  status = "idle";
+  panel.send(cx);
+  await pending;
+  assert.deepEqual([...sent[0].slice(0,4)],["send","--if","idle","t1"]);
+  assert.match(sent[0][4],/markr reply K7M9T89YZZ/);
+  assert.doesNotMatch(sent[0][4],/python3|review\.py|fake/);
+  assert.equal(panel.notes[0].shared,true);
+  const n = panel.notes[0];
+  panel.updateNote(n.id,{...n,resolved:true});
+  assert.equal(panel.notes[0].resolved,true);
+  panel.updateNote(n.id,null);
+  assert.equal(panel.notes.length,0);
+});

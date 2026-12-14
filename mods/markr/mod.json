@@ -1,0 +1,11 @@
+{
+  "title": "Markr",
+  "version": "0.1.0",
+  "place": "none",
+  "focusable": true,
+  "overlay": { "width": 0.9, "height": 0.86 },
+  "palette": [
+    { "title": "Open Markr", "command": "mod.open", "args": { "name": "markr" }, "words": "review git diff markdown plan comments" },
+    { "title": "Markr: Annotate agent selection", "command": "markr.annotate", "words": "quote response feedback" }
+  ]
+}
