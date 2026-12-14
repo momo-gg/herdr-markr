@@ -1052,7 +1052,17 @@ test("selection capture reads only the original agent, handles wide cells, wraps
   assert.throws(()=>captureQuote({...target,selection:{start:{row:0,col:0},end:{row:128,col:1}}},()=>assert.fail()),/128/);
 });
 
-test("annotation button and shortcut share a private, selection-bound popup",async()=>{
+async function annotationHelper(t) {
+  const {parent}=fixture(t);
+  const {copyFileSync}=await import("node:fs");
+  const mod=join(parent,"mods","markr"), helper=join(mod,"review.py");
+  mkdirSync(mod,{recursive:true});
+  copyFileSync(script,helper);
+  return (...args)=>execFileSync("python3",["-I","-B",helper,...args],{encoding:"utf8"});
+}
+
+test("annotation button and shortcut share a private, selection-bound popup",async t=>{
+  const invoke=await annotationHelper(t);
   const space = {id:"s",active:true,tabs:[{id:"tab",active:true}]};
   const agent = {space:"s",tab:"tab",address:"t1",pane:"p1",app:"codex",status:"idle",tab_name:"Local review title"};
   const focus = {space:"s",tab:"tab",terminal:"t1",selection:null};
@@ -1098,8 +1108,7 @@ test("annotation button and shortcut share a private, selection-bound popup",asy
       }
       const req=JSON.parse(args.at(-1));
       if (req.share) assert.doesNotMatch(JSON.stringify(req.share),/Local review title/);
-      const threads=Object.fromEntries((req.share||[]).map(n=>[n.id,{key:"ref",code:"ABCDEFGHJ2",replies:[]}]));
-      return {code:0,stdout:JSON.stringify({trees:[],repositories:[],suggestions:[],missing:[],threads})};
+      return {code:0,stdout:invoke(args.at(-1))};
     }
   });
   cx.timer.after=(_,fn)=>{timers.push(fn);return {cancel(){}};};
@@ -1213,6 +1222,7 @@ test("annotation button and shortcut share a private, selection-bound popup",asy
   assert.equal(stack.active,"review");
   panel.leave();
   panel.render(cx);
+  calls.length=0;
   agent.status="working";
   toggle.annotate(cx);
   const direct=overlay();
@@ -1220,18 +1230,16 @@ test("annotation button and shortcut share a private, selection-bound popup",asy
   direct.render(cx);
   assert.ok(labels.includes("Send now"));
   clicks["send-annotation"]({},cx);
-  direct.close();
-  props={role:"panel"};
-  panel.render(cx);
-  flush();
+  assert.deepEqual(calls, [], "Send now must never switch to the review");
   await settle();
+  assert.equal(closed.at(-1),direct.overlay);
+  direct.close();
   assert.equal(sends.length,2);
   assert.deepEqual([...sends.at(-1).slice(0,4)],["send","--if","working","t1"]);
   assert.match(sends.at(-1)[4],/Please clarify/);
   assert.doesNotMatch(sends.at(-1)[4],/Check this/);
   assert.equal(stack.active,"main");
-  assert.equal(panel.notes[1].delivery.status,"Sent");
-  panel.render(cx);
+  assert.deepEqual(calls, []);
   agent.status="idle";
   toggle.annotate(cx);
   const keyboard=overlay();
@@ -1240,14 +1248,19 @@ test("annotation button and shortcut share a private, selection-bound popup",asy
   assert.equal(stack.active,"main");
   keyboard.comment.emit("submit",{secondary:true},cx);
   keyboard.comment.emit("submit",{secondary:true},cx);
-  keyboard.close();
-  props={role:"panel"};
-  panel.render(cx);
-  flush();
   await settle();
+  assert.equal(closed.at(-1),keyboard.overlay);
+  keyboard.close();
   assert.equal(sends.length,3);
   assert.match(sends.at(-1).at(-1),/Only this note/);
   assert.equal(stack.active,"main");
+  assert.deepEqual(calls, [], "Cmd+Enter must not open the review either");
+  props={role:"panel"};
+  stack.active="review";
+  panel.render(cx);
+  flush();
+  await settle();
+  assert.equal(panel.notes[1].delivery.status,"Sent");
   assert.equal(panel.notes[2].delivery.status,"Sent");
   panel.comment.set_value("unrelated draft");
   panel.edit={id:"draft"};
@@ -1255,6 +1268,92 @@ test("annotation button and shortcut share a private, selection-bound popup",asy
   assert.equal(panel.notes.length,4);
   assert.equal(panel.comment.value(),"unrelated draft");
   assert.equal(panel.edit.id,"draft");
+});
+
+test("popup send stays in standalone chat and restores the thread after a restart",async t=>{
+  const invoke=await annotationHelper(t);
+  const space={id:"s",active:true,tabs:[{id:"tab",active:true}]};
+  const agent={space:"s",tab:"tab",address:"t1",app:"codex",status:"working",tab_name:"Example"};
+  const focus={space:"s",tab:"tab",terminal:"t1",selection:{start:{row:1,col:0},end:{row:1,col:4}}};
+  const navigation=[],sent=[],closed=[],notices=[];
+  let props={role:"toggle"}, code=0;
+  const host={spaces:()=>[space],agents:()=>[agent],focused:()=>focus,terminals:()=>[],panes:()=>[],
+    layout:()=>({}),props:()=>props,settings:()=>({}),notify:n=>notices.push(n),
+    terminalRows:()=>({rows:[{cells:Array.from("quote",text=>({text}))}]}),
+    openOverlay:o=>{props={...o.props,overlay:"compose"};},closeOverlay:id=>closed.push(id),
+    run:name=>navigation.push(name),hc:async args=>{sent.push(args);return {code};},
+    exec:async(_,args)=>({code:0,stdout:invoke(args.at(-1))})};
+  const {open,cx,settle}=await panelFixture(host), toggle=open();
+  const submit=async body=>{
+    toggle.annotate(cx);
+    const form=open();
+    form.comment.set_value(body);
+    form.comment.emit("submit",{secondary:true},cx);
+    form.comment.emit("submit",{secondary:true},cx);
+    await settle();
+    return form;
+  };
+  const first=await submit("Tell me more");
+  assert.deepEqual(navigation,[]);
+  assert.deepEqual(closed,["compose"]);
+  first.close();
+  assert.equal(sent.length,1);
+  const thread=sent[0].at(-1).match(/(?:#|reply )([A-Z2-9]{10})/)[1];
+  assert.equal(JSON.parse(invoke("read",thread)).sessionTitle,undefined);
+  assert.ok(JSON.parse(invoke("reply",thread,"Here is why.")).ok);
+  code=9;
+  const failed=await submit("Second comment");
+  assert.equal(sent.length,2);
+  assert.match(notices.at(-1).body,/blocked/);
+  failed.close();
+  const changed=submit("Third comment");
+  agent.status="blocked";
+  (await changed).close();
+  assert.equal(sent.length,2);
+  assert.deepEqual(navigation,[]);
+  props=null;
+  const fresh=await panelFixture(host), review=fresh.open();
+  const load=async()=>{
+    review.switchView(spaceContext(space,focus,[],[agent],[]),fresh.cx);
+    await fresh.settle();
+  };
+  space.id="another";
+  await load();
+  assert.equal(review.notes.length,0);
+  space.id="s";
+  await load();
+  assert.equal(review.notes.length,3);
+  const note=review.notes.find(n=>n.body==="Tell me more");
+  assert.equal(note.anchor.quote,"quote");
+  assert.equal(note.sessionTitle,"Example");
+  assert.equal(note.delivery.status,"Sent");
+  assert.equal(review.replies(note)[0].body,"Here is why.");
+  assert.equal(review.notes.filter(n=>n.delivery?.status==="Sent").length,1);
+  await load();
+  assert.equal(review.notes.length,3);
+  assert.equal(sent.length,2);
+  assert.deepEqual(navigation,[]);
+});
+
+test("popup receipts import all batches once without overwriting an edited note",async t=>{
+  const invoke=await annotationHelper(t);
+  const {sessionTree}=await import("./mods/markr/model.js");
+  const scope=scopeKey("s",sessionTree());
+  const space={id:"s",active:true,tabs:[]};
+  const share=Array.from({length:35},(_,i)=>({id:String(i),body:"Note "+i,
+    source:{space:"s",address:"t1"},anchor:{kind:"session",quote:"text"}}));
+  invoke(JSON.stringify({action:"threads",scope,share,annotation:"Example"}));
+  const {open,cx,settle,stored}=await panelFixture({spaces:()=>[space],focused:()=>null,
+    agents:()=>[],terminals:()=>[],panes:()=>[],exec:async(_,args)=>({code:0,stdout:invoke(args.at(-1))})});
+  const review=open();
+  stored.set("notes-v1:"+scope,JSON.stringify([{...share[0],body:"Edited"}]));
+  review.switchView(spaceContext(space,null,[],[],[]),cx);
+  await settle();
+  assert.equal(review.notes.length,35);
+  assert.equal(review.notes[0].body,"Edited");
+  assert.equal(review.notes.at(-1).delivery.status,"Delivery unknown");
+  const scan=JSON.parse(invoke(JSON.stringify({action:"scan",sessionScope:scope,folders:[]})));
+  assert.deepEqual(scan.annotations,[]);
 });
 
 test("send one session note to its original agent without sending the rest",async()=>{
@@ -1458,7 +1557,8 @@ test("a stale panel cannot close a shared thread changed in another panel", asyn
   const first=open();
   first.switchView(context,cx);
   await settle();
-  first.acceptCapture({id:"local1",path:"codex t1",source,body:"Original",anchor:fileNote()},cx,"idle");
+  first.acceptCapture({id:"local1",path:"codex t1",source,body:"Original",anchor:fileNote()},cx);
+  first.sendSessionNote(cx,first.notes[0],"idle");
   await settle();
   const stale=open();
   stale.switchView(context,cx);
@@ -1593,7 +1693,8 @@ test("capturing another response during resolution preserves the closed thread a
   const p=open();
   p.switchView(spaceContext(space,null,[],[source],[]),cx);
   await settle();
-  p.acceptCapture({id:"local1",path:"codex t1",source,body:"Original",anchor:fileNote()},cx,"idle");
+  p.acceptCapture({id:"local1",path:"codex t1",source,body:"Original",anchor:fileNote()},cx);
+  p.sendSessionNote(cx,p.notes[0],"idle");
   await settle();
   p.change(p.notes[0],{...p.notes[0],resolved:true},cx);
   p.acceptResponse({id:"response1",path:"codex t1",source,body:"Second note",anchor:{quote:"Captured text"}},cx);

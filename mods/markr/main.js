@@ -150,6 +150,19 @@ function sendArgs(recipient,status,message) {
   return ["send","--if",status,recipient.address,message];
 }
 
+async function deliver(recipient,status,message) {
+  const args=sendArgs(recipient,status,message);
+  if (!args) return statusChanged;
+  const result=await hc(args);
+  return result.code===0 ? null : sendFailure(result.code);
+}
+
+async function shareThreads(scope,recipient,selected,extra={}) {
+  const data=await request({action:"threads",scope,recipient,share:selected.map(localNote),...extra});
+  if (selected.some(n=>!/^[A-Z2-9]{10}$/.test(data.threads[n.id]?.code))) throw new Error("Missing thread code.");
+  return data;
+}
+
 function agentWarning(agent) {
   if (!agent) return "Original session unavailable";
   if (agent.status === "idle") return "";
@@ -259,7 +272,7 @@ export default class Markr extends View {
         this.popup = Markr.popup;
         this.comment = TextareaState.new({rows:3,placeholder:"Write a comment..."});
         this.comment.on("change",(_,c)=>c.notify());
-        this.comment.on("submit",e=>{if (e.secondary && !e.shift && !this.popup.long) this.submitSelection();});
+        this.comment.on("submit",(e,c)=>{if (e.secondary && !e.shift) this.submitSelection(c);});
         cx.timer.after(1,()=>{if (this.popup===Markr.popup) this.comment.focus();});
       } else if (p.role === "selection-tip" && Markr.tip?.token === p.token) {
         this.tip = Markr.tip;
@@ -907,10 +920,12 @@ export default class Markr extends View {
         }
         let trees;
         if (!partial || result.rescan) {
-          result = await request({ action: "scan", folders: c.folders, bases: this.bases,
+          result = await request({ action: "scan", folders: c.folders, bases: this.bases, sessionScope:sessionKey(c.id),
             names: c.names, pinned, selected });
           if (job !== this.epoch || contextKey(current()) !== this.key) return;
           this.error = result.missed ? "Some folders are unavailable." : null;
+          if (result.annotationError) this.error="Cannot read new session notes. Try Refresh.";
+          if (result.annotations?.length) this.importAnnotations(c.id,result.annotations,cx);
           this.repositories = result.repositories;
           this.missing = result.missing;
           this.suggestions = result.suggestions;
@@ -1070,32 +1085,99 @@ export default class Markr extends View {
     this.dismissTip();
   }
 
-  submitSelection(status) {
-    const source = this.popup?.note.source;
-    if (!source || this.popup !== Markr.popup || !this.comment.value().trim()) return;
+  submitSelection(cx,status) {
+    const popup=this.popup, body=this.comment.value().trim();
+    if (!popup || popup!==Markr.popup || this.sending || !body || popup.long) return;
+    const {source}=popup.note;
     const agent = current()?.agents.find(a=>sameAgent(a,source));
-    if (!sendable(agent?.status) || (status && agent.status !== status)) {
+    if (!sendable(agent?.status) || (status && agent.status !== status) || !this.matches(source,agent.status)) {
       notify({title:"Not sent",body:"Check the original agent, or save this note locally.",level:"warning"});
       return;
     }
-    this.saveSelection(agent.status);
+    const expected=agent.status, context=contextKey(current()), started=Date.now();
+    const note={...popup.note,body,id:popup.token,delivery:null};
+    const scope=sessionKey(source.space);
+    this.sending=true;
+    cx.notify();
+    cx.spawn(async c=>{
+      // The editor owns this task. Close it only once the receipt is durable.
+      let data;
+      try {
+        data=await shareThreads(scope,source.app,[note],{annotation:note.sessionTitle || null});
+      } catch {
+        this.sending=false;
+        notify({title:"Not sent",body:"Could not save the reply thread. Check local storage and try again.",level:"error"});
+        c.notify();
+        return;
+      }
+      let failure=statusChanged;
+      if (popup===Markr.popup && context===contextKey(current()) && window()?.visible &&
+          Date.now()-started<=5000 && this.matches(source,expected)) {
+        const message=feedback(sessionTree(),[{...note,code:data.threads[note.id].code}],replyHelper(data.replyMode));
+        try { failure=await deliver(source,expected,message); }
+        catch { failure=noReceipt; }
+      }
+      const delivery={time:Date.now(),target:agentRef(source),
+        status:!failure ? "Sent" : failure.startsWith(noReceipt) ? "Delivery unknown" : "Not sent"};
+      let saved=false;
+      try {
+        saved=(await request({action:"threads",scope,receipt:{id:note.id,delivery}})).saved;
+      } catch { /* The original row remains available with unknown delivery. */ }
+      if (!saved) notify({title:failure ? "Check delivery" : "Sent to "+agentName(source),
+        body:"Could not save the receipt. Check the original agent before retrying.",level:"warning"});
+      else if (failure) notify({title:"Saved in Session notes",body:failure,level:"warning"});
+      else notify({title:"Sent to "+agentName(source),body:"Replies appear in Session notes.",level:"success"});
+      if (popup===Markr.popup) {
+        Markr.popup=null;
+        closeOverlay(this.overlay);
+      }
+    });
   }
 
-  saveSelection(sendStatus = null, response = false) {
+  saveSelection(response = false) {
     const body = this.comment.value().trim();
-    if (!this.popup || this.popup !== Markr.popup || (!response && (!body || this.popup.long))) return;
+    if (this.sending || !this.popup || this.popup !== Markr.popup || (!response && (!body || this.popup.long))) return;
     const {note,token} = this.popup;
-    if (current()?.id !== note.source.space || (sendStatus && !this.matches(note.source,sendStatus))) {
+    if (current()?.id !== note.source.space) {
       notify({title:"Session changed",body:"Check the original session before continuing.",level:"warning"});
       return;
     }
     // Only the review panel can write its own localStorage. Pass the note in
     // memory, never in overlay props or in shared values visible to other mods.
-    Markr.pending.push({note:{...note,body,id:token,delivery:null},sendStatus,response,at:Date.now()});
+    Markr.pending.push({note:{...note,body,id:token,delivery:null},response});
     Markr.popup = null;
     closeOverlay(this.overlay);
     if (dock(layout())) run("layout.select",{stack:"review-body",child:"review"});
     else run("mod.open",{name:"markr"});
+  }
+
+  importAnnotations(space,annotations,cx) {
+    const scope=sessionKey(space), key=noteKey(scope);
+    const notes=read(key,[]), ids=new Set(notes.map(n=>n.id));
+    if (annotations.some(n=>n.source?.space!==space)) throw new Error("Wrong Space for session notes.");
+    const incoming=annotations.filter(n=>!ids.has(n.id));
+    if (incoming.length) {
+      notes.push(...incoming);
+      localStorage.setItem(key,JSON.stringify(notes));
+      if (this.scope===scope) this.notes=notes;
+    }
+    // Acknowledge only after storage succeeds. A repeated import keeps edits.
+    cx.spawn(async c=>{
+      try {
+        const result=await request({action:"threads",scope,imported:annotations.map(n=>n.id)});
+        if (result.annotations?.length && this.space===space) {
+          this.importAnnotations(space,result.annotations,c);
+          if (this.scope===scope) this.mailDirty=true;
+          c.notify();
+        }
+      }
+      catch {
+        if (this.space===space) {
+          this.error="Session notes saved. Refresh to finish importing them.";
+          c.notify();
+        }
+      }
+    });
   }
 
   acceptResponse(note,cx) {
@@ -1149,12 +1231,11 @@ export default class Markr extends View {
         },{off:!!this.edit,tip:"Remove the saved response. Keep its comments and their quotes."}))));
   }
 
-  acceptCapture(note,cx,sendStatus = null) {
+  acceptCapture(note,cx) {
     const scope = sessionKey(note.source.space);
     const key = noteKey(scope);
     const notes = read(key, []);
-    const fresh = !notes.some(n => n.id === note.id);
-    if (fresh) {
+    if (!notes.some(n => n.id === note.id)) {
       notes.push(note);
       localStorage.setItem(key,JSON.stringify(notes));
     }
@@ -1165,16 +1246,12 @@ export default class Markr extends View {
     if (!this.trees.includes(this.sessions)) this.trees.push(this.sessions);
     if (this.scope === scope) this.notes = notes;
     if (this.edit || this.sending || this.updating || this.mode === "handoff") {
-      notify({title:"Saved in Session notes",body:sendStatus ? "Not sent. Finish the current review, then send the note." :
-        "Your current review is still open."});
+      notify({title:"Saved in Session notes",body:"Your current review is still open."});
       return;
     }
     this.tool = null;
     this.selectTree(this.sessions,cx);
     this.openThread(note.id);
-    if (!fresh || !sendStatus) return;
-    if (this.edit) this.error = "Saved locally. Finish your draft, then send the note.";
-    else this.sendSessionNote(cx,this.notes.find(n=>n.id===note.id),sendStatus,true);
   }
 
   rememberReview() {
@@ -2003,7 +2080,7 @@ export default class Markr extends View {
     cx.notify();
   }
 
-  sendSessionNote(cx,n,status,fromPopup=false) {
+  sendSessionNote(cx,n,status) {
     if (!n || this.sending || this.updating || this.queued || !this.tree?.session ||
         this.edit || this.mode === "handoff" || n.resolved || n.delivery?.status === "Sent") return;
     if (!sendable(status) || !this.matches(n.source,status) ||
@@ -2017,7 +2094,7 @@ export default class Markr extends View {
     this.recipient = n.source;
     this.included = new Set([n.id]);
     this.prepare();
-    this.send(cx,false,status,{id:n.id,fromPopup});
+    this.send(cx,false,status,{id:n.id});
   }
 
   send(cx, copy = false, status = "idle", direct = null) {
@@ -2050,9 +2127,7 @@ export default class Markr extends View {
         const shared = new Map();
         for (const g of groups) {
           if (!g.selected.length) continue;
-          const {threads,replyMode} = await request({action:"threads",scope:g.scope,
-            recipient:copy ? null : recipient.app,share:g.selected.map(localNote)});
-          if (g.selected.some(n=>!/^[A-Z2-9]{10}$/.test(threads[n.id]?.code))) throw new Error(problem);
+          const {threads,replyMode} = await shareThreads(g.scope,copy ? null : recipient.app,g.selected);
           shared.set(g.scope,{threads,replyMode});
           const latest = read(noteKey(g.scope),[]);
           if (JSON.stringify(latest) !== JSON.stringify(g.notes)) throw new Error("Comments changed.");
@@ -2078,12 +2153,10 @@ export default class Markr extends View {
         problem = "Could not copy the notes. Try again.";
         if (copy) c.write_to_clipboard(message);
         else {
-          const args = sendArgs(recipient,status,message);
-          if (!args) throw new Error(statusChanged);
           problem = noReceipt;
-          const r = await hc(args);
-          if (r.code !== 0) {
-            problem = sendFailure(r.code);
+          const failure = await deliver(recipient,status,message);
+          if (failure) {
+            problem = failure;
             throw new Error(problem);
           }
         }
@@ -2107,7 +2180,6 @@ export default class Markr extends View {
         this.message = "";
         if (direct) {
           notify({title:"Sent to "+agentName(recipient),body:"Replies appear in Session notes.",level:"success"});
-          if (direct.fromPopup && this.visible() && this.scope === groups[0].scope) this.leave();
         } else if (copy==="focus" && this.matches(recipient,status)) {
           this.leave();
           run("agent.focus",{terminal:recipient.address});
@@ -3965,13 +4037,13 @@ export default class Markr extends View {
         .rounded(5).border_1().border_color(t.accent).text_color(t.foreground).text_size(sizes().ui+1))
       .when(!!warning,el=>el.child(label(warning,t.ansi3).flex_none()))
       .child(h_flex().flex_none().items_center().flex_wrap().gap(6)
-        .child(button(t,"cancel-annotation","Cancel",()=>closeOverlay(this.overlay)))
-        .child(button(t,"review-response","Review text",()=>this.saveSelection(null,true),
-          {tip:"Save this selection locally and annotate several passages as Markdown"}))
+        .child(button(t,"cancel-annotation","Cancel",()=>closeOverlay(this.overlay),{off:this.sending}))
+        .child(button(t,"review-response","Review text",()=>this.saveSelection(true),
+          {off:this.sending,tip:"Save this selection locally and annotate several passages as Markdown"}))
         .child(gap())
         .child(button(t,"save-annotation","Save locally",()=>this.saveSelection(),
-          {off:empty,tip:"Save in Session notes without sending"}))
-        .child(sessionSend(t,"send-annotation",source,agent,empty,false,(_,status)=>this.submitSelection(status),true)));
+          {off:empty || this.sending,tip:"Save in Session notes without sending"}))
+        .child(sessionSend(t,"send-annotation",source,agent,empty,this.sending,(c,status)=>this.submitSelection(c,status),true)));
     const reveal=this.popup.reveal;
     if (!reveal) return form;
     const bounds=this.revealed ? reveal.end : reveal.start;
@@ -4035,11 +4107,9 @@ export default class Markr extends View {
           this.importing = false;
           if (!this.visible()) return;
           while (Markr.pending.length) {
-            const {note,sendStatus,at,response} = Markr.pending[0];
-            const expired = sendStatus && Date.now()-at > 5000;
+            const {note,response} = Markr.pending[0];
             if (response) this.acceptResponse(note,ctx);
-            else this.acceptCapture(note,ctx,expired ? null : sendStatus);
-            if (expired) this.error = "Saved locally. The send request expired. Send from Session notes.";
+            else this.acceptCapture(note,ctx);
             Markr.pending.shift();
           }
           ctx.notify();

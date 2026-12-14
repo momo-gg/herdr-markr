@@ -1,12 +1,14 @@
 # Markr
 
-Review Git changes, Markdown plans, and agent responses in [Herdr](https://herdr.dev/). Select a line or passage, ask a question, and read the reply beside the original text.
+Review Git changes, comment on Markdown plans, and annotate agent replies in [Herdr](https://herdr.dev/).
 
-![A Markdown plan with a highlighted passage, a local comment, and a Mermaid diagram in Markr](preview.png)
+> **Work in progress.** Open for testing.
+
+[Install](#install) · [Annotate a response](#annotate-a-response) · [Review code and plans](#review-code-and-plans) · [Herdr recipe](RECIPE.md)
 
 ## Install
 
-You need Herdr App, Git, and Python 3.9 or later with SQLite support. Use a local Herdr Space. For GitHub pull requests, you also need an authenticated GitHub CLI (`gh`).
+You need Herdr App, Git, and Python 3.9+ with SQLite. Use a local Herdr Space.
 
 Paste this prompt into your coding agent:
 
@@ -23,9 +25,16 @@ Run herdr-app check ~/.config/herdr-app/mods/markr and inspect herdr-app status.
 Do not install the optional agent skill, send messages, or post anything.
 ```
 
-For a manual install, inspect [the mod](mods/markr/) first. If the destination is free, copy `mods/markr/` to `~/.config/herdr-app/mods/markr/`. Run `herdr-app check ~/.config/herdr-app/mods/markr`. Choose `Open Markr` in the Herdr command palette.
+Choose **Open Markr** in the Herdr command palette.
 
-The palette opens the review without a layout change. To annotate terminal selections, add this button to the tab row of your own layout. Keep the existing buttons.
+<details>
+<summary>Manual installation and the Markr button</summary>
+
+1. Inspect [the mod files](mods/markr/). Stop if `~/.config/herdr-app/mods/markr/` already exists.
+2. Copy `mods/markr/` to `~/.config/herdr-app/mods/markr/`.
+3. Run `herdr-app check ~/.config/herdr-app/mods/markr`.
+
+The palette works without a layout change. For **Annotate**, add this button to your existing tab row:
 
 ```json
 {
@@ -36,47 +45,43 @@ The palette opens the review without a layout change. To annotate terminal selec
 }
 ```
 
-## Review a change
+</details>
 
-Open `Worktrees & Branches` to choose a checkout. Markr looks for Git in the terminal folder and its parents. If you start in a parent folder, Markr can suggest repositories that match the Space or tab name. Use `Add repository` to remember a project or `Open once` for one review.
+## Annotate a response
 
-- Choose `Branches` to compare local or remote-tracking branches without switching your checkout. Remote-tracking branches use Git's local records.
-- In a worktree, select `vs` to change the comparison target. Enter `HEAD` for uncommitted changes. Use `Staged` or `Unstaged` to narrow the review.
-- Search the tree or filter it by change type, review status, or unresolved threads. Mark a file as reviewed. If its revision changes, it returns to the unreviewed list.
-- Open a diff and select a line, or select both ends of a range on the same side of one change. Choose `File comment` for the whole file.
+Select text in an agent session and choose **Annotate**. Check the quote and recipient.
 
-![Side-by-side code changes and a discussion about a highlighted line](diff-thread.png)
+| 1. Select the passage | 2. Write your comment |
+| --- | --- |
+| [![Annotate next to selected terminal text, with a custom shortcut](annotate.png)](annotate.png) | [![Comment box with the quote, recipient, and interruption warning](annotate-reply.png)](annotate-reply.png) |
 
-Choose `Open plan` to review a Markdown document. Select a passage or choose `Comment on diagram`. The preview supports local static SVGs and a subset of Mermaid flowcharts and sequence diagrams. Unsupported Mermaid stays visible as source.
+Choose **Save locally** to keep the note in Markr. On macOS, `Cmd+Enter` sends it to the original agent. **Send now** can interrupt a running task.
 
-With Markr focused, press `Cmd+P` to find a file, `J` or `K` to move between files, and `?` for shortcuts. Use `Review settings` to change the shortcuts.
+Open **Session notes** to read replies. Choose **Reply** to continue the thread or **Resolve** to close it.
 
-## Annotate an agent response
+<details>
+<summary>See a conversation in Session notes</summary>
 
-Select text in a local agent session and choose `Annotate`. The shortcut in the screenshot is a custom binding.
+![The original quote, agent replies, and an inline reply box](session-notes.png)
 
-![Annotate appears beside selected terminal text with the configured shortcut](annotate.png)
+</details>
 
-Read the quote and recipient before sending. Choose `Save locally` to keep the note in `Session notes`. On macOS, `Cmd+Enter` sends the note directly to the original agent. If the agent is working, `Send now` can interrupt it.
+## Review code and plans
 
-![The annotation editor shows the selected text, original session, and a warning that sending can interrupt the task](annotate-reply.png)
+| Git changes | Markdown plans |
+| --- | --- |
+| [![Side-by-side diff with a comment on a changed line](diff-thread.png)](diff-thread.png) | [![Markdown plan with a highlighted passage and a Mermaid diagram](preview.png)](preview.png) |
+| Open **Worktrees & Branches**. Review a branch without switching checkouts. Select a line or range to comment. | Choose **Open plan**. Select a passage or choose **Comment on diagram**. |
 
-## Follow up
+In a file, `Cmd+Enter` saves your comment locally. Open **File comments** to review it. Choose **Send to agent** to check the message and recipient before sending.
 
-`Session notes` keeps discussions about agent responses. `File comments` lists discussions about files in the selected review. `Agents` shows the sessions in this Space and their linked worktrees.
+`Cmd+P` finds a file. `J` and `K` move between files. Press `?` for all shortcuts.
 
-Choose `Reply` to write below the last message. The conversation stays visible. Choose `Resolve` when you accept the change.
+<details>
+<summary>What gets shared?</summary>
 
-![A session thread with the original quote, replies, and an inline reply box](session-notes.png)
+Messages can include paths, selected text, and earlier replies. Agents need local access to the [reply helper](mods/markr/review.py). The [Markr skill](skills/markr/SKILL.md) is optional.
 
-The plan, diff, and thread screenshots use a sample repository and example conversations. The two Annotate screenshots show a live selection.
+GitHub reviews require an authenticated GitHub CLI (`gh`). Posting comments to GitHub is a separate action.
 
-## What leaves your machine
-
-Saving a note does not contact an agent or GitHub. For file comments, `Cmd+Enter` saves locally. Choose `Send to agent` in the toolbar to review the message and select a recipient. You can also copy the message. It can contain paths, selected text, and earlier replies.
-
-An agent needs local access to Markr to reply in the thread. Markr includes a Python helper. The [optional agent skill](skills/markr/SKILL.md) explains how to answer with the `markr` command.
-
-Opening GitHub pull requests uses `gh`. Posting a GitHub review comment is a separate action. Preview the selected comments before you post them.
-
-See the [Herdr recipe](RECIPE.md) for the layout, local storage, and limits. To run the tests from this repository, use `node --test review.test.mjs`.
+</details>

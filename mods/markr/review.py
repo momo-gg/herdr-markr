@@ -1019,6 +1019,25 @@ def assign_thread_code(db, ref):
     raise ValueError("Could not allocate a reply code.")
 
 
+def pending_annotations(scope):
+    # The popup and review have separate Herdr storage. Read only the
+    # annotations waiting for this Space, not the entire thread history.
+    path = DATA / "threads.db"
+    if DATA.is_symlink() or path.is_symlink() or not path.is_file():
+        return []
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotations'").fetchone():
+            return []
+        rows = db.execute("""SELECT t.note, a.title, a.delivery FROM annotations a
+                             JOIN threads t USING(scope,id) WHERE scope=? AND t.ref IS NOT NULL
+                             ORDER BY a.rowid LIMIT 32""", (hashlib.sha256(scope.encode()).hexdigest(),))
+        return [dict(json.loads(note), sessionTitle=title, shared=True, delivery=json.loads(delivery))
+                for note, title, delivery in rows]
+    finally:
+        db.close()
+
+
 def threads(req):
     # Only explicitly shared threads enter the mailbox. The UI owns resolutions.
     path = DATA / "threads.db"
@@ -1065,6 +1084,21 @@ def threads(req):
             return {"ok": True}
 
         scope = hashlib.sha256(req["scope"].encode()).hexdigest()
+        if "annotation" in req or "receipt" in req or req.get("imported"):
+            db.execute("""CREATE TABLE IF NOT EXISTS annotations (
+                scope TEXT, id TEXT, title TEXT, delivery TEXT, PRIMARY KEY(scope,id),
+                FOREIGN KEY(scope,id) REFERENCES threads(scope,id) ON DELETE CASCADE)""")
+        if "receipt" in req:
+            receipt = req["receipt"]
+            db.execute("UPDATE annotations SET delivery=? WHERE scope=? AND id=?",
+                       (json.dumps(receipt["delivery"]), scope, receipt["id"]))
+            db.commit()
+            return {"saved": db.total_changes == 1}
+        if req.get("imported"):
+            db.executemany("DELETE FROM annotations WHERE scope=? AND id=?",
+                           [(scope, i) for i in req["imported"]])
+            db.commit()
+            return {"annotations": pending_annotations(req["scope"])}
         for id_ in req.get("close", []):
             db.execute("UPDATE threads SET ref=NULL,note=NULL WHERE scope=? AND id=?", (scope, id_))
         for id_ in req.get("remove", []):
@@ -1077,6 +1111,9 @@ def threads(req):
                        (scope, n["id"], secrets.token_hex(16), json.dumps(n)))
             ref, = db.execute("SELECT ref FROM threads WHERE scope=? AND id=?", (scope, n["id"])).fetchone()
             assign_thread_code(db, ref)
+            if "annotation" in req:
+                db.execute("INSERT INTO annotations VALUES(?,?,?,?)",
+                           (scope, n["id"], req["annotation"], '{"status":"Delivery unknown"}'))
         db.commit()
         rows = db.execute("""SELECT id,ref,code,replies FROM threads
                              LEFT JOIN thread_codes USING(ref) WHERE scope=?""", (scope,))
@@ -1138,6 +1175,11 @@ def main():
         response = resolve(request["path"], request.get("exact", False))
     elif action == "scan":
         response = discover(request)
+        if request.get("sessionScope"):
+            try:
+                response["annotations"] = pending_annotations(request["sessionScope"])
+            except (OSError, sqlite3.Error):
+                response["annotationError"] = True
     elif action == "patch":
         response=patch_preview(request)
     elif action == "sequence":
