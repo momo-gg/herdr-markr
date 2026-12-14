@@ -6,6 +6,8 @@ Review Git changes, comment on Markdown plans, and annotate agent replies in [He
 
 [Install](#install) · [Annotate a response](#annotate-a-response) · [Review code and plans](#review-code-and-plans) · [Herdr recipe](RECIPE.md)
 
+https://github.com/user-attachments/assets/5fa3687f-fc4d-4830-b8e2-29e296aab99b
+
 ## Install
 
 Paste this into your coding agent:
@@ -22,18 +24,13 @@ Select text in an agent session and choose **Annotate**. Check the quote and rec
 
 | 1. Select the passage | 2. Write your comment |
 | --- | --- |
-| [![Annotate next to selected terminal text, with a custom shortcut](annotate.png)](annotate.png) | [![Comment box with the quote, recipient, and interruption warning](annotate-reply.png)](annotate-reply.png) |
+| [![Annotate beside a selected sentence in the agent's reply](annotate.png)](annotate.png) | [![The selected quote, recipient, comment, and Send to agent button](annotate-reply.png)](annotate-reply.png) |
 
 Choose **Save locally** to keep the note in Markr. On macOS, `Cmd+Enter` sends it to the original agent. **Send now** can interrupt a running task.
 
 Open **Session notes** to read replies. Choose **Reply** to continue the thread or **Resolve** to close it.
 
-<details>
-<summary>See a conversation in Session notes</summary>
-
-![The original quote, agent replies, and an inline reply box](session-notes.png)
-
-</details>
+[![The original quote, agent replies, and an inline reply box in Session notes](session-notes.png)](session-notes.png)
 
 ## Review code and plans
 
@@ -45,6 +42,10 @@ Open **Session notes** to read replies. Choose **Reply** to continue the thread 
 In a file, `Cmd+Enter` saves your comment locally. Open **File comments** to review it. Choose **Send to agent** to check the message and recipient before sending.
 
 `Cmd+P` finds a file. `J` and `K` move between files. Press `?` for all shortcuts.
+
+| Worktrees | Branches |
+| --- | --- |
+| [![Two worktrees in the same Herdr Space](worktrees.png)](worktrees.png) | [![Branch list with the base branch and linked worktrees](branches.png)](branches.png) |
 
 <details>
 <summary>What gets shared?</summary>
