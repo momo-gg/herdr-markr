@@ -8,11 +8,9 @@ Review a branch, a local change, or a Markdown plan in a Herdr Space. Select cod
 
 Open Markr over 90% of the window width and 86% of its height. An optional dock uses the terminal area. Follow Herdr's theme, UI size, and text size. Use the terminal font for code.
 
-- Put the Space name and color in the top bar. Group Worktrees & Branches, Open plan, File comments, Session notes, and Agents beside the review actions. Keep the tools in place when the send status changes.
-- Use the same height and insets for each breadcrumb row. Align the Back controls and page titles. On narrow windows, move the navigation below the tools.
-- Show the checkout, branch, totals, and comparison target above the file list and preview. Use the theme's addition and deletion colors. Label missing line counts as uncounted.
-- Give the file pane 312 px on wide windows. Reduce it to 288, 256, or 224 px as space decreases. Put the comparison scope, progress, search, sort, and filters above the tree.
-- Put the diff or Markdown preview on the right. Show comments beside their selection. Place your messages on the right and agent replies on the left. Keep the thread and inline reply box within 780 px in Session notes.
+- Put the compound repo/branch/base switcher on the left of a shared top bar, **Review · Inbox · Repos** navigation in the center, and quick actions (Open plan, Command Palette, Refresh, Settings, Close) on the right.
+- Keep resizable split panes across **Review** (Files + Source Control | Diff/Markdown Canvas | Threads & Findings Inspector), **Inbox** (Thread list | Conversation detail), and **Repos** (Repositories | Worktrees / Branches / Pull Requests). Scale panes responsively across widths: three panes at `>= 860 px`, mutually exclusive sidebars at `580–859 px`, and clean single-pane navigation below `580 px`.
+- Show inline thread cards directly below anchored diff lines alongside a jumpable diff minimap and a passive agent **Findings** badge. Auto-collapse the file sidebar on single-file Markdown plans so prose stays centered with **Approve plan** and **Request changes** in the footer bar.
 
 ## How it behaves
 
@@ -20,13 +18,13 @@ Use the active local Space. Start at the terminal folder and walk up to the near
 
 List linked worktrees and load branches on request. Show local and remote-tracking branches with their base, commit date, worktree, and change counts. Open a committed comparison without switching branches. Require confirmation to create or remove a linked worktree.
 
-Hover over a control to read its tooltip. Click a file to see its diff. Switch between unified and side-by-side views. Select a line or a range on one side of a change. For Markdown, select a passage or choose Comment on diagram. Use File comment for the whole file.
+Hover over a control to read its tooltip. Opening a review auto-opens the first unreviewed text diff and reveals it in the file tree. Switch between unified and side-by-side views, stage or unstage files (`S`) and commit staged changes with index-drift verification, or compare staged, unstaged tracked, and commit-range layers. Select a line or range on one side of a change; for Markdown, select a passage or choose Comment on diagram. Use Comment (`whole`) for the whole file.
 
-Open a thread from its marker. Keep earlier messages and timestamps visible while the reviewer writes a reply. Track reviewed files by revision. Allow the reviewer to compare later edits with a saved snapshot or earlier feedback.
+Open a thread inline or in the right Inspector. Keep earlier messages and timestamps visible while writing a reply. Track reviewed files by revision (`V`) and jump with **Next unreviewed**. Allow the reviewer to compare later edits with a saved snapshot or earlier feedback.
 
-When the Markr button is visible, show Annotate beside a selection in an agent terminal. Open the editor near the selection. Show the quote, recipient, local save action, and send action. On macOS, Cmd+Enter sends a session note but saves a file comment. Escape closes the current interaction. Press ? in the review for shortcuts.
+When the Markr button is visible, show Annotate beside a selection in an agent terminal. Open the popup anchored directly to the Annotate button (animating smoothly upward, downward, or clamped to the viewport). Show the cleaned quote, comment input, **Save locally**, **Add to prompt** (`Cmd+Shift+Enter` / `Ctrl+Shift+Enter` — appends to the agent's live terminal prompt without sending via Herdr's native command bus), and **Send to agent** (`Cmd+Enter` / `Ctrl+Enter`). Escape closes the current interaction. Press `?` in the review for shortcuts.
 
-In Agents, show the session name, status, and linked worktree. Highlight working agents with the theme's green. Use muted text for idle, blocked, done, and error states. Allow sends to idle or working agents only. Warn before interrupting work. Recheck the terminal before delivery. Keep a session note with its original agent.
+In **Inbox**, default to open threads across worktrees and sessions, show the latest message preview, allow direct replies (`R`) without silently redirecting away from an unavailable original agent, and include a collapsible live Space **Agents** strip showing status and linked worktrees. Allow sends to idle or working agents only, warn before interrupting work, and recheck the terminal before delivery.
 
 ## Built from
 
@@ -52,7 +50,7 @@ review-body: stack, active = main
 ```
 
 - The manifest sets `place` to `none`. Use `mod.open` with the name `markr` for the overlay. Use `layout.select` only with the matching stack.
-- In `main.js`, read `theme()`, `settings()`, `props()`, `layout()`, and `window()`. Use GPUI lists for files and diff rows. Use selectable `TextView.markdown` blocks for plans. Use Herdr's bundled icons. Skip live work during `checking()`.
+- In `main.js`, read `theme()`, `settings()`, `props()`, `layout()`, and `window()`. Split UI views cleanly under `mods/markr/ui/` (`tokens.js`, `primitives.js`, `shell.js`, `review.js`, `diff.js`, `inbox.js`, `repos.js`, `overlays.js`, `index.js`). Use GPUI virtual lists and native `h_resizable` panes. Use selectable `TextView.markdown` blocks for plans. Use Herdr's bundled icons. Skip live work during `checking()`.
 - Combine `spaces()`, `focused()`, `panes()`, `agents()`, and `terminals()` in `model.js`. Use `pickFolder` and `pickFiles` for manual choices. Use `watchFolder` to detect local changes.
 - Read the selected terminal rows for an annotation. Use `openOverlay` for the prompt and editor. On macOS, query Reduce Motion with `osascript` before animating the transition.
 - Run `python3 -I -B` with `mods/markr/review.py` under `appHome()`. Use Git for checkout discovery, merge bases, line counts, and patches. Use `figures.py` for local diagrams and image previews.

@@ -1,6 +1,6 @@
 {
   "title": "Markr",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "place": "none",
   "focusable": true,
   "overlay": { "width": 0.9, "height": 0.86 },

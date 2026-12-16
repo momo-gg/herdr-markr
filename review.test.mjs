@@ -272,6 +272,7 @@ async function panelFixture(overrides = {}) {
   const { readFileSync } = await import("node:fs");
   const { runInNewContext } = await import("node:vm");
   const model = await import("./mods/markr/model.js");
+  const markrUI = await import("./mods/markr/ui/index.js");
   const source = readFileSync(new URL("./mods/markr/main.js",import.meta.url),"utf8");
   const stored = new Map(), pending = [], requests = [];
   const input = () => {
@@ -280,7 +281,7 @@ async function panelFixture(overrides = {}) {
     return {on:(name,fn)=>events[name]=fn,emit:(name,event,cx)=>events[name]?.(event,cx),
       value:()=>value,set_value:v=>value=v,blur(){},focus(){}};
   };
-  const host = { ...model, View:class {}, checking:()=>false, props:()=>null,
+  const host = { ...model, ...markrUI, uiSizes:markrUI.sizes, View:class {}, checking:()=>false, props:()=>null,
     InputState:{new:input}, TextareaState:{new:input},
     Select:{new:()=>overrides.div()},Popup:{new:()=>overrides.div()},
     VirtualListScrollHandle:{new:()=>({scroll_to_item(){}})},
@@ -948,7 +949,7 @@ test("handoff selects only an installed Markr skill and matching launcher", asyn
   assert.equal(mode("other",parent),"local");
 });
 
-test("the sidebar reveals agent findings explicitly, walks the diff and flags stale quotes",async()=>{
+test("the inspector reveals agent findings explicitly, walks the diff and flags stale quotes",async()=>{
   const tree={root:"/repo",branch:"main",head:"abc",fork:"abc",files:[{path:"a.js"},{path:"dist/b.js"}]};
   const items=tree.files.map(({path},i)=>({id:"finding-"+i,path,created:123,body:"Check "+path,
     anchor:{kind:"lines",side:"new",from:1,to:1,label:"new L1",quote:"after"}}));
@@ -978,19 +979,21 @@ test("the sidebar reveals agent findings explicitly, walks the diff and flags st
   const p=open(),t=new Proxy({},{get:()=>"#888888"});
   p.space="s";p.width=1040;p.height=700;
   p.selectTree(tree,cx);
-  const render=()=>{labels.length=0;p.sidebar(t,cx);p.viewer(t);};
+  p.filtersOpen=true;
+  const render=()=>{labels.length=0;p.ui().reviewView.render(p,t,cx);};
   render();
   assert.ok(tracked.some(([id,handle])=>id==="file-role-trigger" && handle===p.triggerFocus));
-  assert.equal(tracked.filter(([,handle])=>handle===p.triggerFocus).length,2);
-  assert.ok(labels.includes("Agent findings"));
+  assert.ok(labels.includes("Findings"));
   assert.ok(!labels.includes("Check a.js"));
   assert.ok(labels.includes("Generated"));
   lists.paths("1",cx);
   render();
   assert.ok(labels.includes("dist/b.js"));
   clicks.findings({},cx);await settle();render();
+  assert.equal(p.inspectorOpen,true);
+  assert.equal(p.inspectorTab,"findings");
   assert.ok(labels.includes("Check a.js"));
-  lists.findings("0",cx);await settle();render();
+  clicks["finding-row-0"]({},cx);await settle();render();
   assert.ok(labels.includes("Next"));
   clicks["finding-next"]({},cx);await settle();render();
   assert.equal(p.file.path,"dist/b.js");
@@ -1000,6 +1003,7 @@ test("the sidebar reveals agent findings explicitly, walks the diff and flags st
   assert.equal(p.file.path,"a.js");
   assert.equal(p.rows[p.cursor].text,"after");
   clicks["hide-findings"]({},cx);render();
+  assert.equal(p.inspectorOpen,false);
   assert.ok(!labels.includes("Check a.js"));
 });
 
@@ -1359,11 +1363,12 @@ test("standalone control, idle scans, burst handling and foreground catch-up", a
   const { readFileSync } = await import("node:fs");
   const { runInNewContext } = await import("node:vm");
   const model = await import("./mods/markr/model.js");
+  const markrUI = await import("./mods/markr/ui/index.js");
   const source = readFileSync(new URL("./mods/markr/main.js",import.meta.url),"utf8");
   let tick, click, pending;
   let active = true;
   const calls = [], watches = [];
-  const host = { ...model, View:class {}, theme:()=>({}),settings:()=>({}),
+  const host = { ...model, ...markrUI, uiSizes:markrUI.sizes, View:class {}, theme:()=>({}),settings:()=>({}),
     layout:()=>({id:"root",children:[{id:"tabs"}]}),checking:()=>false,props:()=>null,
     home:()=>"/home/test", appHome:()=>"/herdr",window:()=>({active,visible:true}),
     localStorage:{getItem:()=>null}, InputState:{new:()=>({on(){}})},
@@ -1613,9 +1618,9 @@ test("annotation button and shortcut share a private, selection-bound popup",asy
   assert.ok(panel.tree.session);
   assert.equal(sends.length,0);
   assert.ok(labels.includes("Save locally"));
-  panel.toolbar({});
-  assert.ok(labels.includes("Send to agent (1)"));
-  panel.noteList(theme(), {agents:[agent]});
+  panel.ui().shell.footerBar(panel, theme(), {agents:[agent]});
+  assert.ok(labels.includes("Send review"));
+  panel.ui().inboxView.render(panel, theme(), {agents:[agent]});
   assert.ok(labels.includes("Not sent"));
   const id=panel.notes[0].id;
   clicks["send-"+id]({},cx);
@@ -1937,12 +1942,15 @@ test("a seen done turn reaches its original agent; send errors survive a refresh
   p.scan(cx,true);
   await settle();
   const colors={accent:"#6699cc",ansi2:"#aabbcc",foreground:"#eeeeee"};
-  p.noteList(colors,{agents:[a]});
-  p.toolbar({});
-  for (const text of ["Sent","Not sent","Go to agent","Edit","Reply","Approve","Resolve","Delete"])
+  p.selectedInboxId="a";
+  p.ui().inboxView.render(p,colors,{agents:[a]});
+  assert.ok(labels.includes("Sent"));
+  p.selectedInboxId="b";
+  p.ui().inboxView.render(p,colors,{agents:[a]});
+  p.ui().shell.footerBar(p,colors,{agents:[a]});
+  for (const text of ["Not sent","Focus agent","Edit","Reply to thread…","Resolve","Delete","Send review"])
     assert.ok(labels.includes(text),text);
   assert.ok(labels.some(l=>/blocked/i.test(l)));
-  assert.ok(labels.includes("Send to agent (1)"));
   assert.ok(!labels.some(l=>l.includes("private error output")));
   code=0;
   p.sendSessionNote(cx,p.notes[1],"idle");
@@ -1950,16 +1958,16 @@ test("a seen done turn reaches its original agent; send errors survive a refresh
   assert.equal(calls.length,3);
   assert.equal(p.notes[1].delivery.status,"Sent");
   labels.length=0;
-  p.noteList(colors,{agents:[a]});
+  p.ui().inboxView.render(p,colors,{agents:[a]});
   assert.ok(!labels.some(l=>/blocked/i.test(l)));
   p.acceptCapture({...note,id:"third",body:"for first agent"},cx);
   p.acceptCapture({...note,id:"fourth",body:"also for first agent"},cx);
   p.acceptCapture({...note,id:"fifth",source:{...source,address:"t2"},body:"for another agent"},cx);
-  p.toolbar({});
-  assert.ok(labels.includes("Send by agent (3)"));
+  p.ui().shell.footerBar(p,colors,{agents:[a]});
+  assert.ok(labels.includes("Send review"));
   p.handoff(cx);
   assert.deepEqual([...p.included],["third","fourth"]);
-  p.sendView({},{agents:[a]});
+  p.ui().overlays.sendView(p,colors,{agents:[a]});
   assert.ok(labels.includes("Send 2 to agent"));
   assert.equal(calls.length,3);
   p.send(cx);
@@ -2424,7 +2432,7 @@ test("branch picker loads on demand, reuses counts, and keeps pinned reviews sep
   }});
   const {open,cx,settle}=await panelFixture({
     spaces:()=>[space],agents:()=>[],focused:()=>null,terminals:()=>[],panes:()=>[],
-    div:node,v_flex:node,h_flex:node,svg,Input:{new:node},settings:()=>({}),
+    div:node,v_flex:node,h_flex:node,svg,Input:{new:node},Scrollbar:{vertical:node},v_virtual_list:()=>node(),settings:()=>({}),
     exec:async(_,args)=>{
       const req=JSON.parse(args.at(-1));
       requests.push(req);
@@ -2442,7 +2450,7 @@ test("branch picker loads on demand, reuses counts, and keeps pinned reviews sep
   p.switchView(spaceContext(space,null,[],[],[]),cx);
   await settle();
   p.mode="worktrees";
-  p.worktrees({});
+  p.body({},space,cx);
   assert.deepEqual(requests.map(r=>r.action),["scan"]);
   clicks.branches0({},cx);
   await settle();
@@ -2458,7 +2466,10 @@ test("branch picker loads on demand, reuses counts, and keeps pinned reviews sep
   await settle();
   assert.deepEqual(requests.at(-1).heads,["12","13","14","15"]);
   clicks["branches-sort-files"]({},cx);
+  p.mode="worktrees";
+  p.body({},space,cx);
   clicks["sort-0name"]({},cx);
+  p.mode="branches";
   const second=open();
   assert.equal(second.branchSort.field,"files");
   assert.equal(second.branchSort.descending,true);
@@ -2479,7 +2490,7 @@ test("branch picker loads on demand, reuses counts, and keeps pinned reviews sep
   assert.notEqual(p.scope,scopeKey("s",live));
   assert.equal(p.command("history",cx),false);
   assert.equal(p.command("turn",cx),false);
-  p.summary({},space,cx);
+  p.ui().reviewView.filesPane(p,{},cx);
   clicks["back-branches"]({},cx);
   await settle();
   assert.equal(p.branches.query,"TOPIC-15");
@@ -2556,15 +2567,16 @@ test("review state stays local and invalidates only edited files, filters never 
   assert.equal(open().filter.compact,true);
 });
 
-test("review threads keep authors, timestamps and theme colors on opposite sides in reading order",async()=>{
-  const lines=[];
+test("review threads keep linear reading order with author dots, timestamps and readable body size",async()=>{
+  const lines=[],dots=[];
   const box=()=>new Proxy({},{
     get:(node,k,el)=>(...args)=>{
       if (k==="when" && args[0]) args[1](el);
       if (k==="children") node.children=args[0];
       if (k==="child" && typeof args[0]==="string") lines.push(args[0]);
-      if (k==="bg" || k==="border_color" || k==="text_size") node[k]=args[0];
-      if (k==="justify_end" || k==="justify_start") node.align=k;
+      if (k==="bg") { node.bg=args[0]; if (node.isDot) dots.push(args[0]); }
+      if (k==="rounded_full") node.isDot=true;
+      if (k==="text_size") node.text_size=args[0];
       if (k==="inspect") return node;
       if (k==="child" && typeof args[0]!=="string") (node.parts??=[]).push(args[0]);
       return el;
@@ -2577,14 +2589,13 @@ test("review threads keep authors, timestamps and theme colors on opposite sides
   p.mail={t:{replies:[{author:"Agent",body:"Yes",time:1700000100000}]}};
   for (const [accent,ansi2] of [["#223344","#556677"],["#998877","#998877"]]) {
     lines.length=0;
-    const stack=p.messages({accent,ansi2,foreground:"#ffffff"},note);
+    dots.length=0;
+    const stack=p.messages({accent,ansi2,foreground:"#ffffff",dim:"#888888",border:"#333333"},note);
     const rows=stack.inspect().children.map(el=>el.inspect());
-    assert.deepEqual(Array.from(rows,r=>r.align),["justify_end","justify_start","justify_end"]);
-    for (const [i,row] of rows.entries()) {
-      const bubble=row.parts[0].inspect(),color=i===1 ? ansi2 : accent;
-      assert.equal(bubble.bg.slice(0,7),color);
-      assert.equal(bubble.border_color.slice(0,7),color);
-      assert.equal(bubble.parts.at(-1).inspect().text_size,17);
+    assert.equal(rows.length,3);
+    assert.deepEqual(dots,[accent,ansi2,accent]);
+    for (const row of rows) {
+      assert.equal(row.parts.at(-1).inspect().text_size,16);
     }
     assert.deepEqual(lines.filter(s=>!/^2023-/.test(s)),["You",note.body,"Agent","Yes","You","Thanks"]);
     assert.equal(lines.length,9);
@@ -2598,7 +2609,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
     get:(o,k,el)=>(...args)=>{
       if (k==="when" && args[0]) args[1](el);
       if (k==="on_key_down" && o.id?.endsWith("-choices")) controls.get(o.id).key=key=>args[0]({key},cx);
-      else if (k==="on_key_down") handleKey=args[0];
+      else if (k==="on_key_down" && (!o.id || o.id==="review-root")) handleKey=args[0];
       if (k==="on_action") actions.set(...args);
       if (k==="id") {o.id=args[0];controls.set(o.id,{});}
       if (o.id && k==="on_click") controls.get(o.id).click=()=>args[0]({},cx);
@@ -2638,38 +2649,30 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   draw();
   await settle();
   draw();
-  assert.ok(labels.includes("QA Studio"));
-  assert.ok(labels.some(label=>label.includes("Cmd+P")));
+  assert.ok(labels.includes("sample"));
+  assert.ok(labels.includes("Review") && labels.includes("Inbox") && labels.includes("Repos"));
   assert.equal(controls.get("next-note").disabled,true);
-  assert.ok(controls.has("browse-branches-0"));
   for (const width of [1380,540,810,1160]) {
     p.width=width;
     draw();
-    assert.ok(!controls.has("share"));
-    assert.equal(controls.get("review-utilities").min_w ?? 0,0,"Do not reserve space for a hidden Send button");
-    assert.equal(controls.get("review-nav").align,"end","Right-align navigation even on its own row");
-    assert.ok(labels.includes("Worktrees & Branches"),"Show both destinations at "+width);
-    assert.match(controls.get("folder").accessibility_label,/Worktrees & Branches/);
+    assert.ok(controls.has("review-toolbar") && controls.has("review-footer"));
+    assert.equal(controls.get("share").disabled,true,"Send review stays disabled with zero open notes");
     assert.equal(controls.get("file-controls")?.accessibility_label,"Filter changed files");
-    assert.equal(controls.get("review-tools")?.accessibility_label,"Review tools");
     assert.equal(controls.get("layer-options")?.accessibility_label,"Compare changes");
-    assert.match(controls.get("comments").accessibility_label,/comments/i);
-    assert.ok([...controls.keys()].indexOf("layer-options")<[...controls.keys()].indexOf("sort"));
-    assert.ok(labels.includes("Modified 2"));
-    assert.ok(!labels.includes("−0"));
-    assert.match(controls.get("commands").accessibility_label,/commands/i);
+    assert.match(controls.get("commands").accessibility_label,/Commands/);
     assert.match(controls.get("refresh").accessibility_label,/Refresh/);
-    for (const id of ["rounds","continuous","watch","layer-staged","layer-unstaged",
-        "progress-todo","progress-open","flat","fold","sort","status-M","next-note","commands","settings"]) {
+    for (const id of ["nav-review","inbox","folder","layer-staged","layer-unstaged","toggle-filters","next-note","commands","settings"]) {
       assert.equal(controls.get(id)?.role,"button",id);
       assert.ok(controls.get(id).accessibility_label,id);
     }
   }
-  p.fileOptions({shortcuts:"off"});
+  p.filtersOpen=true;
   draw();
-  assert.ok(!labels.some(label=>label.includes("Cmd+P")));
-  p.fileOptions({shortcuts:"all"});
-  draw();
+  assert.equal(controls.get("review-tools")?.accessibility_label,"Review tools");
+  for (const id of ["rounds","continuous","watch","progress-todo","progress-open","order-path"]) {
+    assert.equal(controls.get(id)?.role,"button",id);
+  }
+  p.filtersOpen=false;
   assert.ok(keys.length && keys.every(k=>k.context==="MarkrReview"));
   actions.get("markr_files")({},cx);
   draw();
@@ -2678,7 +2681,6 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   await settle();
   draw();
   assert.equal(p.file.path,"b.js");
-  assert.ok(labels.includes("Session notes"));
   const livePreview=p.preview;
   space.folder="/new-working-directory";
   draw();
@@ -2687,62 +2689,44 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   await settle();
   draw();
   assert.equal(p.preview,livePreview);
-  assert.ok(labels.includes("Agents"));
-  controls.get("session-notes").click();
+  // Open unified Inbox workspace (agents strip starts collapsed to preserve reading space)
+  controls.get("inbox").click();
   draw();
-  assert.ok(p.tree.session);
-  assert.ok(!controls.has("trees"));
-  const topBar=controls.get("review-toolbar");
+  assert.equal(p.mode,"inbox");
+  assert.ok(!controls.has("review-footer"),"Review footer must not bleed into Inbox");
+  controls.get("toggle-agents").click();
+  draw();
+  assert.ok(labels.includes("Review plan"));
   const first={id:"old",path:"test t1",source:{space:"s",address:"t1"},body:"Earlier",captured:1700000000000,
     anchor:{kind:"session",label:"Session selection",quote:"Original text"}};
+  p.selectTree(p.sessions,cx);
+  p.mode="inbox";
   p.notes=[{...first,delivery:{status:"Sent"}}];
+  p.selectedInboxId="old";
   draw();
-  const backHeight=controls.get("back").h;
-  const backWidth=controls.get("back").min_w;
-  const header=controls.get("review-page-bar");
-  assert.ok(labels.includes("Review sent"));
-  assert.deepEqual(controls.get("review-toolbar"),topBar,"Keep toolbar spacing when the review action appears");
+  assert.ok(labels.includes("Sent"));
+  // Switch to Repos workspace and back
   controls.get("folder").click();
   draw();
-  assert.ok(labels.includes("Space repositories"));
-  assert.equal(controls.get("back").h,backHeight,"Back button height changed between pages");
-  assert.ok(backWidth && controls.get("back").min_w===backWidth,"Reserve the same space before the breadcrumb divider");
-  assert.ok(header?.min_h && header.py);
-  assert.deepEqual(controls.get("review-page-bar"),header);
-  assert.ok(labels.includes("Review sent"),"Navigation must keep the review status in place");
-  assert.ok(controls.get("share").disabled);
-  controls.get("back").click();
+  assert.ok(labels.includes("Repositories"));
+  controls.get("inbox").click();
   draw();
-  assert.ok(!controls.get("share").disabled);
   p.notes=[first,{...first,id:"new",body:"Most recent",captured:first.captured+60000}];
   p.mail={old:{replies:[{author:"Agent",body:"Done now",time:first.captured+120000}]}};
+  p.selectedInboxId="old";
   draw();
-  assert.ok(labels.indexOf("Most recent")<labels.indexOf("Earlier"));
   assert.ok(labels.includes("Replied"));
-  assert.ok(labels.filter(s=>/2023-11-\d\d \d\d:\d\d/.test(s)).length>=3);
-  controls.get("fold-note-old").click();
-  draw();
-  assert.ok(!labels.includes("Done now"));
-  controls.get("fold-all-notes").click();
-  draw();
-  assert.ok(labels.includes("Done now"));
+  assert.ok(labels.filter(s=>/2023-11-\d\d \d\d:\d\d/.test(s)).length>=2);
   controls.get("notes-order-trigger").click();
   draw();
   controls.get("notes-order-option-activity").click();
   draw();
-  assert.ok(labels.indexOf("Earlier")<labels.indexOf("Most recent"));
   assert.equal(open().noteSort.field,"activity");
-  assert.ok(labels.includes("Review plan"));
   controls.get("all-replyold").click();
   draw();
   assert.ok(labels.includes("Done now"),"Reply must keep the previous agent message visible");
-  assert.ok(labels.indexOf("Done now") < labels.indexOf("Send to agent"));
-  assert.ok(labels.indexOf("Send to agent") < labels.indexOf("Most recent"),"Reply belongs under the selected note");
-  assert.equal(labels.filter(text=>text==="Original text").length,2,"Each note shows its quote once");
   assert.ok(labels.includes("Cmd+Enter to send"));
   assert.ok(controls.get("submit-note").disabled);
-  assert.ok(!controls.get("fold-note-old")?.click);
-  assert.ok(!controls.get("all-replynew")?.click);
   p.comment.set_value("Follow up");
   draw();
   assert.ok(!controls.get("submit-note").disabled);
@@ -2750,6 +2734,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   draw();
   assert.ok(controls.has("all-replyold") && labels.includes("Done now"));
   assert.ok(!labels.includes("Follow up"));
+  // Removing the thread mid-draft still keeps the composer & cancel button reachable
   controls.get("all-replyold").click();
   p.comment.set_value("Unsent text");
   p.notes=p.notes.filter(n=>n.id!=="old");
@@ -2758,88 +2743,58 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   assert.ok(!controls.get("submit-note")?.click && !controls.get("save")?.click);
   assert.equal(p.comment.value(),"Unsent text");
   controls.get("cancel").click();
-  p.notes.unshift(first);
-  p.notes[0].sessionTitle="Original title";
-  agent.address="t3";
   draw();
-  assert.ok(labels.includes("Original title"));
-  agent.address="t1";
-  controls.get("back").click();
+  // Return to Review workspace and inspect diff options & file header
+  controls.get("nav-review").click();
   await settle();
   draw();
   assert.equal(p.file.path,"b.js");
-  controls.get("inbox").click();
-  draw();
-  assert.ok(labels.includes("Agents in this Space"));
-  assert.ok(labels.includes("Review plan"));
-  p.inbox.reviews.get(scopeKey("s",p.sessions)).notes=[first];
-  draw();
-  controls.get("agent-notes0").click();
-  draw();
-  assert.equal(p.noteAgent.address,"t1");
-  controls.get("back").click();
-  await settle();
-  draw();
-  assert.equal(p.mode,"inbox");
-  controls.get("back-inbox").click();
-  draw();
-  assert.equal(controls.get("diff-options")?.accessibility_label,"Diff display");
   assert.ok(controls.get("whole")?.accessibility_label.includes("Shift+C"));
+  p.diffOptionsOpen=true;
   for (const width of [540,810,1160]) {
     p.width=width;
     draw();
     assert.equal(controls.get("file-heading").accessibility_label,"File review");
-    assert.equal(controls.get("file-actions").accessibility_label,"File actions");
+    assert.equal(controls.get("diff-options")?.accessibility_label,"Diff display");
     assert.match(controls.get("reviewed").accessibility_label,/Mark as reviewed/);
     assert.match(controls.get("whole").accessibility_label,/whole file/);
     assert.match(controls.get("diff-split").accessibility_label,/Side by side/);
     assert.match(controls.get("diff-whitespace").accessibility_label,/Ignore whitespace/);
     assert.ok(controls.has("expand-diff"));
-    const ids=[...controls.keys()];
-    assert.ok(ids.includes("code-area"));
-    assert.ok(ids.indexOf("file-heading") < ids.indexOf("code-area"));
-    assert.ok(ids.indexOf("code-area") < ids.indexOf("diff-options"));
+    assert.ok(controls.has("code-area"));
   }
   const fileScrolls=[];
   p.fileScroll.scroll_to_item=index=>fileScrolls.push(index);
-  for (const [option,enable,disable] of [
-    ["diff-split",/old and new.*columns/i,/one column/i],
-    ["diff-words",/changed words/i,/whole lines/i],
-    ["diff-syntax",/keywords/i,/code colors/i],
-    ["diff-fold",/3 or more unchanged lines/i,/expand.*unchanged lines/i],
-    ["diff-whitespace",/spaces or tabs/i,/include.*whitespace/i],
-    ["expand-diff",/20 unchanged lines/i,/3 unchanged lines/i],
-  ]) {
-    const control=()=>controls.get(option);
-    assert.match(control().tooltip,enable,option);
-    control().click();
-    await settle();
-    draw();
-    assert.match(control().tooltip,disable,option);
-    assert.ok(control().accessibility_label.includes(control().tooltip));
-    if (option==="diff-split") {
-      assert.equal(controls.has("code-x"),false,"Split columns must fit inside the viewport");
-      assert.ok(labels.includes("Original") && labels.includes("Changed"));
-      p.scroll.offset=()=>({y:0});
-      controls.get("split-diff").resize(340);
-      draw();
-      assert.ok(p.layoutRows().columns>=11,"Narrow split keeps space for code");
-      controls.get("split-diff").resize(800);
-      draw();
-      assert.ok(p.layoutRows().columns>=30);
-    }
-    if (option==="diff-whitespace") assert.ok(labels.some(text=>text.includes("Turn off Ignore whitespace")));
-    control().click();
-    await settle();
-    draw();
-    assert.match(control().tooltip,enable,option);
-    if (option==="diff-split") assert.ok(controls.has("code-x"),"Unified lines still scroll horizontally");
-  }
+  // Test Split/Unified toggle + diff options popover
+  controls.get("diff-split").click();
+  await settle();
+  draw();
+  assert.equal(controls.has("code-x"),false,"Split columns must fit inside the viewport");
+  assert.ok(labels.includes("Original") && labels.includes("Changed"));
+  p.scroll.offset=()=>({y:0});
+  controls.get("split-diff").resize(340);
+  draw();
+  assert.ok(p.layoutRows().columns>=11,"Narrow split keeps space for code");
+  controls.get("split-diff").resize(800);
+  draw();
+  assert.ok(p.layoutRows().columns>=30);
+  controls.get("diff-unified").click();
+  await settle();
+  draw();
+  assert.ok(controls.has("code-x"),"Unified lines still scroll horizontally");
+  controls.get("diff-whitespace").click();
+  await settle();
+  draw();
+  assert.ok(labels.some(text=>text.includes("Turn off Ignore whitespace")));
+  controls.get("diff-whitespace").click();
+  await settle();
+  draw();
   assert.deepEqual(fileScrolls,[],"Changing the diff display must keep the file list in place");
   controls.get("diff-fold").click();
   draw();
   assert.match(controls.get("expand-diff").tooltip,/stay folded/);
   controls.get("diff-fold").click();
+  p.diffOptionsOpen=false;
   draw();
   focused=false;
   key("j");
@@ -2853,7 +2808,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   assert.equal(p.rows[p.cursor].kind,"-");
   key("c");
   draw();
-  assert.ok(labels.includes("Local only"));
+  assert.ok(labels.includes("Saved to review"));
   assert.ok(labels.includes("Cmd+Enter to save"));
   assert.ok(!labels.includes("Cmd+Enter to send"));
   p.comment.set_value("Was this intentional?");
@@ -2874,7 +2829,6 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   assert.ok(labels.includes("Was this intentional?"),"Keep the discussion next to the diff while replying");
   assert.equal(revealed.at(-1),1,"Bring the latest reply into view");
   assert.ok(controls.has("reply-"+thread) && controls.has("code-area"));
-  assert.ok(!labels.includes("Click another line to extend"));
   assert.ok(!controls.has("submit-note"));
   assert.ok(!controls.get("hide-thread")?.click);
   p.comment.set_value("A saved draft");
@@ -2886,7 +2840,17 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   controls.get("cancel").click();
   draw();
   assert.ok(controls.has("in-reply"+thread));
-  controls.get("comments").click();
+  // Open Threads inspector right beside the diff
+  controls.get("toggle-inspector").click();
+  draw();
+  assert.equal(p.inspectorOpen,true);
+  assert.ok(controls.has("inspector-pane") && controls.has("code-area"));
+  controls.get("toggle-inspector").click();
+  draw();
+  // Reply from Inbox workspace
+  controls.get("inbox").click();
+  draw();
+  p.selectedInboxId=thread;
   draw();
   controls.get("all-reply"+thread).click();
   draw();
@@ -2898,7 +2862,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   controls.get("save").click();
   draw();
   assert.ok(controls.has("notes-list") && labels.includes("Follow up on the change"));
-  controls.get("back").click();
+  controls.get("nav-review").click();
   draw();
   assert.ok(labels.includes("Mark reviewed"));
   key("v");
@@ -2924,7 +2888,7 @@ test("focused review sends shortcuts through the view, renders pickers, settings
   draw();
   assert.ok(labels.includes("Preview cache"));
   assert.ok(labels.includes("Git-ignored files"));
-  assert.ok(labels.includes("Changed files") && labels.includes("Review") && labels.includes("Performance"));
+  assert.ok(labels.includes("Files & Source Control") && labels.includes("Review") && labels.includes("Performance"));
   assert.ok(controls.has("edit-shortcuts"));
   controls.get("cache-trigger").click();
   draw();
@@ -3742,11 +3706,12 @@ test("comment lifecycle, moved selection and handoff without a live terminal", a
   const { readFileSync } = await import("node:fs");
   const { runInNewContext } = await import("node:vm");
   const model = await import("./mods/markr/model.js");
+  const markrUI = await import("./mods/markr/ui/index.js");
   const source = readFileSync(new URL("./mods/markr/main.js", import.meta.url), "utf8");
   const saved = new Map(), sent = [];
   let active = "s", status = "idle";
   const host = {
-    ...model, View: class {}, spaces: () => [{ id:active, active:true, tabs:[] }],
+    ...model, ...markrUI, uiSizes:markrUI.sizes, View: class {}, spaces: () => [{ id:active, active:true, tabs:[] }],
     agents: () => [{ space:"s", address:"t1", tab:"tab", status, app:"app" }],
     focused: () => null, panes: () => [], terminals: () => [],
     appHome:()=>"/sample",window:()=>({visible:true}),
@@ -3800,4 +3765,1291 @@ test("comment lifecycle, moved selection and handoff without a live terminal", a
   assert.equal(panel.notes[0].resolved,true);
   panel.updateNote(n.id,null);
   assert.equal(panel.notes.length,0);
+});
+
+test("Git stage, unstage, and commit actions validate paths, protect secrets, and update summary flags", t => {
+  const { root, git, write } = fixture(t);
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.invalid");
+  write("tracked.txt", "before\n");
+  git("add", "tracked.txt");
+  git("commit", "-m", "base");
+  git("checkout", "-q", "-b", "feature");
+  write("tracked.txt", "after\n");
+  write("new.txt", "hello\n");
+  write(".env", "SECRET=1\n");
+
+  const branch = git("symbolic-ref", "--short", "HEAD").toString().trim();
+  const head = git("rev-parse", "HEAD").toString().trim();
+  const scan0 = read({ action: "scan", folders: [root], bases: [], names: [], pinned: [] });
+  const files0 = new Map(scan0.trees[0].files.map(f => [f.path, f]));
+  assert.equal(files0.get("tracked.txt").unstaged, true);
+  assert.equal(files0.get("tracked.txt").staged, undefined);
+  assert.equal(files0.get("new.txt").unstaged, true);
+
+  // Protected secrets cannot be staged explicitly, and stage all skips them.
+  const denied = read({ action: "stage", root, branch, head, paths: [".env"] });
+  assert.match(denied.error, /Protected/);
+
+  const stagedOne = read({ action: "stage", root, branch, head, paths: ["tracked.txt"] });
+  assert.equal(stagedOne.ok, true);
+  const scan1 = read({ action: "scan", folders: [root], bases: [], names: [], pinned: [] });
+  const files1 = new Map(scan1.trees[0].files.map(f => [f.path, f]));
+  assert.equal(files1.get("tracked.txt").staged, true);
+
+  const stagedAll = read({ action: "stage", root, branch, head, all: true });
+  assert.equal(stagedAll.ok, true);
+  assert.equal(git("diff", "--cached", "--name-only").toString().trim().split("\n").sort().join(","), "new.txt,tracked.txt");
+
+  // Unstage one file, then commit the remaining staged file.
+  const unstagedOne = read({ action: "unstage", root, branch, head, paths: ["new.txt"] });
+  assert.equal(unstagedOne.ok, true);
+  assert.equal(git("diff", "--cached", "--name-only").toString().trim(), "tracked.txt");
+
+  const emptyMsg = read({ action: "commitStaged", root, branch, head, message: "   " });
+  assert.match(emptyMsg.error, /commit message/i);
+
+  const committed = read({ action: "commitStaged", root, branch, head, message: "Update tracked" });
+  assert.equal(committed.ok, true);
+  assert.notEqual(committed.commit, head);
+  assert.equal(git("log", "-1", "--format=%s").toString().trim(), "Update tracked");
+
+  // Nothing staged now -> commit refuses cleanly.
+  const emptyIdx = read({ action: "commitStaged", root, branch, head: committed.commit, message: "Empty" });
+  assert.match(emptyIdx.error, /No staged changes/);
+
+  // Stale head -> stage refuses cleanly.
+  const stale = read({ action: "stage", root, branch, head, paths: ["new.txt"] });
+  assert.match(stale.error, /branch changed/i);
+});
+
+test("inline diff mounts comment cards and line composer directly beneath anchored lines", async () => {
+  const ids = [], labels = [], clicks = {};
+  const node = () => new Proxy({}, {
+    get: (o, k, el) => (...args) => {
+      if (k === "when" && args[0]) args[1](el);
+      if (k === "id") { o.id = args[0]; ids.push(args[0]); }
+      if (o.id && k === "on_click") clicks[o.id] = () => args[0]({}, cx);
+      if (k === "child" && typeof args[0] === "string") labels.push(args[0]);
+      return el;
+    }
+  });
+  const tree = { root: "/sample", branch: "feat", head: "a".repeat(40), fork: "b".repeat(40), base: "main", folders: [],
+    files: [{ path: "app.js", old: "app.js", status: "M", stamp: ["M", 1], add: 2, delete: 1, unstaged: true }] };
+  const { open, cx, settle, stored } = await panelFixture({
+    spaces: () => [{ id: "s", name: "Dev", named: true, tabs: [], active: true }],
+    agents: () => [], focused: () => null, terminals: () => [], panes: () => [], home: () => "/home",
+    settings: () => ({}), window: () => ({ visible: true, active: false, platform: "macos" }),
+    theme: () => new Proxy({}, { get: () => "#445566" }),
+    h_flex: node, v_flex: node, div: node, svg: node,
+    Input: { new: node }, Textarea: { new: node }, Scrollbar: { vertical: node }, Select: { new: node }, Popup: { new: node },
+    v_virtual_list: (id, end, h, key, rows) => {
+      if (id === "code") throw new Error("Small diff should render eagerly for inline comments");
+      rows({ start: 0, end });
+      return node();
+    },
+    exec: async (_, args) => {
+      const req = JSON.parse(args.at(-1));
+      if (req.action === "scan") return { code: 0, stdout: JSON.stringify({ trees: [tree], repositories: [], missing: [], suggestions: [] }) };
+      return { code: 0, stdout: JSON.stringify({ patch: "@@ -1,2 +1,3 @@\n line1\n-old\n+new1\n+new2\n" }) };
+    }
+  });
+  cx.stop_propagation = () => {};
+  const p = open();
+  p.width = 1200;
+  p.render(cx);
+  await settle();
+  p.open(tree.files[0], cx, false);
+  await settle();
+
+  // Click line row to open inline composer right inside code-area (between diff rows and file-actions).
+  ids.length = 0; labels.length = 0;
+  p.chooseLine(3, cx);
+  p.render(cx);
+  assert.equal(p.inlineEdit, true);
+  assert.ok(ids.includes("code-area"));
+  assert.ok(ids.includes("save"));
+  assert.ok(ids.indexOf("diff-row-3") < ids.indexOf("save"));
+  assert.ok(ids.indexOf("save") < ids.indexOf("diff-row-4"));
+
+  // Save comment -> renders inline thread card right under line 3 with Edit/Reply/Resolve/Delete.
+  p.comment.set_value("Check null case");
+  p.finish(true, cx);
+  ids.length = 0; labels.length = 0;
+  p.render(cx);
+  const tid = p.notes[0].id;
+  assert.equal(p.inlineThreads.has(tid), true);
+  assert.ok(ids.indexOf("diff-row-3") < ids.indexOf("conversation-" + tid));
+  assert.ok(ids.indexOf("conversation-" + tid) < ids.indexOf("diff-row-4"));
+  assert.ok(ids.includes("in-edit" + tid));
+  assert.ok(ids.includes("in-remove" + tid));
+  assert.ok(ids.includes("stage-file"));
+  assert.ok(labels.includes("Check null case"));
+});
+
+test("quick-action selectionTip presets prefill Annotate or jump to Markdown response review", async () => {
+  const clicks = {}, overlays = [];
+  const node = () => new Proxy({}, {
+    get: (o, k, el) => (...args) => {
+      if (k === "when" && args[0]) args[1](el);
+      if (k === "id") o.id = args[0];
+      if (o.id && k === "on_click") clicks[o.id] = () => args[0]({}, cx);
+      return el;
+    }
+  });
+  let currentProps = null;
+  const { open, cx } = await panelFixture({
+    props: () => currentProps,
+    spaces: () => [{ id: "s", name: "Dev", tabs: [{ id: "tb", active: true }], active: true }],
+    agents: () => [{ space: "s", tab: "tb", address: "t1", app: "claude", pane: "p1", status: "idle" }],
+    focused: () => ({ space: "s", tab: "tb", agent: "t1", selection: { start: { row: 0, col: 0 }, end: { row: 0, col: 4 } } }),
+    terminals: () => [{ address: "t1", created_ms: 1 }],
+    panes: () => [],
+    terminalRows: () => ({ total: 1, rows: [{ cells: [..."hello"].map(text => ({ text })), wrapped: false }] }),
+    keys: () => [], settings: () => ({}), window: () => ({ visible: true, active: true, platform: "macos" }),
+    theme: () => new Proxy({}, { get: () => "#334455" }),
+    h_flex: node, v_flex: node, div: node, svg: node, Textarea: { new: node },
+    openOverlay: o => { overlays.push(o); return "ov" + overlays.length; },
+    closeOverlay: () => {}
+  });
+  cx.stop_propagation = () => {};
+  const tipView = open();
+  const key = JSON.stringify([{ address: "t1", tab: "tb", space: "s", app: "claude", pane: "p1", created: 1 }, { row: 0, col: 0 }, { row: 0, col: 4 }]);
+  tipView.constructor.tip = { key, token: "tok1", position: { x: 100, y: 100 }, hint: "⌘⇧A", overlay: "tip-ov" };
+  tipView.tip = tipView.constructor.tip;
+  tipView.render(cx);
+  assert.ok(clicks["quick-good"] && clicks["quick-fix"] && clicks["quick-read"]);
+  clicks["quick-good"]();
+  assert.equal(tipView.constructor.popup?.preset, "Looks good.");
+  currentProps = { overlay: "ov1", role: "annotation", token: tipView.constructor.popup.token };
+  const formView = open();
+  assert.equal(formView.comment.value(), "Looks good.");
+});
+
+test("formatPromptSnippet cleans terminal indentation, blockquotes selections, and stacks consecutive additions", async () => {
+  const { cleanQuote, formatPromptSnippet } = await import("./mods/markr/model.js");
+  assert.equal(cleanQuote("\n\n    const a = 1;\n      return a;\n  \n"), "const a = 1;\n  return a;");
+  const first = formatPromptSnippet("    const a = 1;\n\n    return a;", "Handle null input");
+  assert.equal(first, "> const a = 1;\n>\n> return a;\n\nHandle null input");
+  assert.ok(!first.endsWith("\n"), "Must never end with trailing newline");
+  const second = formatPromptSnippet("  retry(3)", "Cap at 2 retries", { append: true });
+  assert.equal(second, "\n\n> retry(3)\n\nCap at 2 retries");
+  const quoteOnly = formatPromptSnippet("  error: ECONNREFUSED", "");
+  assert.equal(quoteOnly, "> error: ECONNREFUSED");
+});
+
+test("Add to prompt pastes formatted quote+comment without sending, tracks multi-item count, restores clipboard, and auto-resets on working", async () => {
+  const space = { id: "s", active: true, tabs: [{ id: "tb", active: true }] };
+  const agent = { space: "s", tab: "tb", address: "t1", pane: "p1", app: "claude", status: "idle", created: 1 };
+  const focus = { space: "s", tab: "tb", terminal: "t1", selection: { start: { row: 0, col: 0 }, end: { row: 0, col: 9 } } };
+  let clipboard = "user-original-clip";
+  const runs = [], sends = [], notices = [], closed = [], overlays = [], timers = [], clicks = {}, labels = [];
+  let currentProps = { role: "toggle" };
+  const el = () => new Proxy({}, {
+    get: (o, k, chain) => (...args) => {
+      if (k === "id") o.id = args[0];
+      if (k === "when" && args[0]) args[1](chain);
+      if (k === "on_click" && o.id) clicks[o.id] = args[0];
+      if (k === "child" && typeof args[0] === "string") labels.push(args[0]);
+      return chain;
+    }
+  });
+  const { open, cx } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Textarea: { new: el },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    props: () => currentProps,
+    layout: () => null,
+    spaces: () => [space], agents: () => [agent], terminals: () => [{ address: "t1", state: "live", created_ms: 1 }],
+    panes: () => [], focused: () => focus, keys: () => [{ section: "terminal", keys: "cmd-shift-a", action: "markr.annotate" }],
+    terminalRows: () => ({ rows: [{ cells: Array.from("hello code", text => ({ text })) }] }),
+    openOverlay: o => { overlays.push(o); return "ov" + overlays.length; },
+    closeOverlay: id => closed.push(id),
+    notify: n => notices.push(n),
+    run: (name, args) => runs.push({ name, args }),
+    hc: async args => { sends.push(args); return { code: 0 }; },
+  });
+  cx.read_from_clipboard = () => clipboard;
+  cx.write_to_clipboard = text => { clipboard = text; };
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+  cx.timer.after = (_, fn) => { timers.push(fn); return { cancel() {} }; };
+  const flush = () => { while (timers.length) timers.shift()(cx); };
+
+  const toggle = open();
+  // First selection -> Add to prompt
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov1", role: "annotation", token: toggle.constructor.popup.token };
+  const form1 = open();
+  form1.comment.set_value("Explain this line");
+  form1.render(cx);
+  assert.ok(labels.includes("Add to prompt"));
+  assert.ok(clicks["append-prompt"]);
+  let pasted1 = null;
+  const origRun = runs.push.bind(runs);
+  runs.push = item => { if (item.name === "terminal.paste") pasted1 = clipboard; return origRun(item); };
+  clicks["append-prompt"]({}, cx);
+  flush();
+  assert.equal(sends.length, 0, "Add to prompt must NEVER call hc send");
+  assert.equal(pasted1, "> hello code\n\nExplain this line");
+  assert.equal(clipboard, "user-original-clip", "Original clipboard must be restored after paste");
+  assert.equal(closed.at(-1), "ov1");
+  assert.ok(runs.some(r => r.name === "agent.focus" && r.args.terminal === "t1"));
+  assert.ok(runs.some(r => r.name === "terminal.clear_selection" && r.args.terminal === "t1"));
+  assert.ok(runs.some(r => r.name === "terminal.paste"));
+  form1.close();
+
+  // Second selection in same turn -> no internal prompt-outbox callout, still prepends \n\n on Cmd+Shift+Enter
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov2", role: "annotation", token: toggle.constructor.popup.token };
+  const form2 = open();
+  labels.length = 0;
+  form2.comment.set_value("Also add tests");
+  form2.render(cx);
+  assert.ok(!labels.some(l => /in current prompt/.test(l)), "Internal prompt-outbox callout must be removed; literal terminal prompt is the outbox");
+  let pasted2 = null;
+  runs.push = item => { if (item.name === "terminal.paste") pasted2 = clipboard; return origRun(item); };
+  form2.comment.emit("submit", { secondary: true, shift: true }, cx);
+  flush();
+  assert.equal(pasted2, "\n\n> hello code\n\nAlso add tests");
+  assert.equal(sends.length, 0);
+  form2.close();
+
+  // Agent transitions to working -> prompt draft count resets automatically (next paste starts fresh without leading \n\n)
+  agent.status = "working";
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov3", role: "annotation", token: toggle.constructor.popup.token };
+  const form3 = open();
+  form3.comment.set_value("Fresh turn note");
+  let pasted3 = null;
+  runs.push = item => { if (item.name === "terminal.paste") pasted3 = clipboard; return origRun(item); };
+  form3.appendToPrompt(cx);
+  flush();
+  assert.equal(pasted3, "> hello code\n\nFresh turn note", "Prompt count must auto-reset once agent starts working");
+  form3.close();
+  toggle.close();
+});
+
+test("Overdrive floating picker keeps workspace mounted underneath and diff minimap rail jumps with flash HUD", async () => {
+  const space = { id: "s", active: true, folder: "/repo", tabs: [{ id: "tb", active: true }] };
+  const rows = [];
+  for (let i = 1; i <= 20; i++) {
+    rows.push({
+      section: 0,
+      kind: i === 6 ? "-" : i === 7 || i === 15 ? "+" : " ",
+      old: i === 7 || i === 15 ? null : i,
+      next: i === 6 ? null : i,
+      text: "line " + i,
+    });
+  }
+  const ids = [], clicks = {}, timers = [];
+  const el = () => new Proxy({}, {
+    get: (o, k, chain) => (...args) => {
+      if (k === "id") { o.id = args[0]; ids.push(args[0]); }
+      if (k === "when" && args[0]) args[1](chain);
+      if (k === "on_click" && o.id) clicks[o.id] = args[0];
+      return chain;
+    }
+  });
+  const { open, cx } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Input: { new: el }, Textarea: { new: el },
+    Scrollbar: { vertical: el }, Select: { new: el }, Popup: { new: el },
+    v_virtual_list: () => { const l = { size_full: () => l, track_scroll: () => l, role: () => l, on_item_click: () => el() }; return l; },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    spaces: () => [space], agents: () => [], terminals: () => [], panes: () => [], focused: () => null,
+    props: () => ({}),
+    layout: () => ({ id: "review-body", type: "stack", active: "review", children: [{ id: "main" }, { id: "review", content: { mod: "markr", props: { role: "panel" } } }] }),
+  });
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+  cx.timer.after = (_, fn) => { timers.push(fn); return { cancel() {} }; };
+  const p = open();
+  p.width = 1200; p.height = 800; p.space = "s";
+  p.tree = { root: "/repo", branch: "main", base: "origin/main", head: "abc", fork: "abc", files: [{ path: "a.js", status: "M", add: 2, delete: 1 }] };
+  p.scope = "scope-a";
+  p.file = p.tree.files[0];
+  p.preview = { text: "" };
+  p.rows = rows;
+  p.columns = 20;
+
+  // Render Review with diff minimap
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("diff-minimap"), "Diff minimap rail must render for diffs >= 12 rows");
+  assert.ok(clicks["mm-14"] || clicks["mm-10"], "Minimap buckets must be clickable");
+  (clicks["mm-14"] || clicks["mm-10"])({}, cx);
+  assert.ok(p.flashRow && p.hunkHud, "Clicking minimap must flash landed row and show HUD");
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("hunk-hud"), "Transient Hunk HUD pill must render after jump");
+  while (timers.length) timers.shift()(cx);
+  assert.equal(p.flashRow, null);
+  assert.equal(p.hunkHud, null);
+
+  // Open floating Command Palette -> underlying diff stays mounted!
+  p.tool = "actions";
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("floating-picker-backdrop") && ids.includes("floating-picker-dialog"));
+  assert.ok(ids.includes("diff-minimap"), "Live diff workspace must remain visible beneath floating picker");
+});
+
+test("Round 2 polish: roundsView uses rounds() and r.ids, commitInput notifies on change, and error boundary recovers", async () => {
+  const clicks = {};
+  const disabled = {};
+  const labels = [];
+  const el = () => {
+    const o = {};
+    let myId = null;
+    const proxy = new Proxy(o, {
+      get: (_, k) => {
+        if (k === "then") return undefined;
+        return (...a) => {
+          if (k === "id") myId = a[0];
+          else if (k === "disabled" && myId) disabled[myId] = Boolean(a[0]);
+          else if (k === "on_click" && myId) clicks[myId] = a[0];
+          else if (k === "child" && typeof a[0] === "string") labels.push(a[0]);
+          else if (k === "when" && a[0]) a[1](proxy);
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  };
+  const space = { id: "s", active: true, folder: "/repo", tabs: [] };
+  let notified = 0;
+  const { open, cx } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Input: { new: el }, Textarea: { new: el },
+    Scrollbar: { vertical: el }, Select: { new: el }, Popup: { new: el },
+    v_virtual_list: () => { const l = { size_full: () => l, track_scroll: () => l, role: () => l, accessibility_label: () => l, on_item_click: () => el() }; return l; },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    spaces: () => [space], agents: () => [], terminals: () => [], panes: () => [], focused: () => null,
+    props: () => ({}),
+    layout: () => ({ id: "review-body", type: "stack", active: "review", children: [{ id: "main" }, { id: "review", content: { mod: "markr", props: { role: "panel" } } }] }),
+  });
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+  cx.notify = () => { notified++; };
+  const p = open();
+  p.width = 1200; p.height = 800; p.space = "s";
+  p.scan = () => {};
+  p.render(cx);
+  p.tree = { root: "/repo", branch: "main", base: "origin/main", head: "abc", fork: "abc", files: [{ path: "a.js", status: "M", staged: true, add: 1, delete: 0 }] };
+  p.scope = "scope-rounds";
+  p.notes = [{ id: "n1", path: "a.js", body: "Check edge case", anchor: { kind: "lines", side: "new", from: 1, to: 1, label: "L1" } }];
+
+  // 1. rounds() & roundsView render related comment from r.ids and wire compare(cx, r.kind, r)
+  p.recordRound(p.scope, "feedback", { id: "snap-1", time: Date.now() }, p.notes);
+  assert.equal(p.rounds().length, 1);
+  p.mode = "rounds";
+  let compared = null;
+  p.compare = (_, kind, round) => { compared = { kind, round }; };
+  labels.length = 0;
+  p.render(cx);
+  assert.ok(labels.includes("Check edge case"), "roundsView must read related comments from r.ids");
+  assert.ok(clicks["round-since-0"], "Changes since button must render");
+  assert.equal(clicks["round-at-0"], undefined, "Broken duplicate At this round button must be removed");
+  clicks["round-since-0"]({}, cx);
+  assert.equal(compared.kind, "feedback");
+  assert.equal(compared.round.id, "snap-1");
+
+  // 2. commitInput notifies on change to enable Commit CTA immediately
+  p.mode = null;
+  notified = 0;
+  p.render(cx);
+  assert.equal(disabled["commit-staged"], true);
+  p.commitInput.set_value("fix: polish commit box");
+  p.commitInput.emit("change", {}, cx);
+  assert.ok(notified > 0, "commitInput change must trigger cx.notify()");
+  p.render(cx);
+  assert.equal(disabled["commit-staged"], false);
+
+  // 3. render() error boundary exposes Reset view recovery
+  const origBody = p.body;
+  p.body = () => { throw new Error("boom"); };
+  p.mode = "rounds";
+  p.render(cx);
+  assert.ok(clicks["reset-view"], "Error boundary must render Reset view button");
+  p.body = origBody;
+  clicks["reset-view"]({}, cx);
+  assert.equal(p.mode, null);
+  assert.equal(p.tool, null);
+});
+
+test("Top context bar shows canonical repo + branch, opens worktrees/branches popover, and switches without teleporting to Repos", async () => {
+  const ids = [], clicks = {}, listClicks = {}, labels = [], keyHandlers = [], timers = [];
+  const el = () => {
+    const o = {};
+    let myId = null;
+    const proxy = new Proxy(o, {
+      get: (_, k) => {
+        if (k === "then") return undefined;
+        return (...a) => {
+          if (k === "id") { myId = a[0]; ids.push(a[0]); }
+          else if (k === "on_click" && myId) clicks[myId] = a[0];
+          else if (k === "on_key_down" && myId === "review-root") keyHandlers.push(a[0]);
+          else if (k === "child" && typeof a[0] === "string") labels.push(a[0]);
+          else if (k === "when" && a[0]) a[1](proxy);
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  };
+  const space = { id: "s", active: true, folder: "/dev/launch", tabs: [{ id: "tb", active: true }] };
+  const branchCalls = [];
+  const branchData = {
+    base: "refs/remotes/origin/main",
+    branches: [
+      { ref: "refs/heads/design/launch-journeys", name: "design/launch-journeys", remote: false, head: "aaa111".padEnd(40, "0"), updated: 2000, worktree: "/dev/launch-wt1" },
+      { ref: "refs/heads/feat/pricing-v2", name: "feat/pricing-v2", remote: false, head: "bbb222".padEnd(40, "0"), updated: 1900 },
+      { ref: "refs/remotes/origin/main", name: "origin/main", remote: true, head: "ccc333".padEnd(40, "0"), updated: 1800 },
+    ],
+  };
+  const { open, cx, settle, stored } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Input: { new: el }, Textarea: { new: el },
+    Scrollbar: { vertical: el }, Select: { new: el }, Popup: { new: el },
+    v_virtual_list: (id, count, _h, keyFn, renderRange) => {
+      if (count > 0) renderRange({ start: 0, end: count });
+      const l = {
+        size_full: () => l, track_scroll: () => l, role: () => l, accessibility_label: () => l,
+        on_item_click: fn => { listClicks[id] = fn; return el(); },
+      };
+      return l;
+    },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    spaces: () => [space], agents: () => [], terminals: () => [], panes: () => [], focused: () => null,
+    props: () => ({}),
+    layout: () => ({ id: "review-body", type: "stack", active: "review", children: [{ id: "main" }, { id: "review", content: { mod: "markr", props: { role: "panel" } } }] }),
+    exec: async (_, args) => {
+      const req = JSON.parse(args.at(-1));
+      branchCalls.push(req);
+      if (req.action === "branches") return { code: 0, stdout: JSON.stringify(branchData) };
+      if (req.action === "branch") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            root: req.root, branch: "feat/pricing-v2", ref: req.ref, head: req.head, commit: req.head,
+            fork: req.baseHead, base: "origin/main", baseRef: req.baseRef, baseHead: req.baseHead,
+            reason: "Committed changes", folders: [], files: [{ path: "pricing.ts", status: "M", add: 12, delete: 2 }],
+          }),
+        };
+      }
+      return { code: 0, stdout: JSON.stringify({ trees: [], repositories: [], missing: [], suggestions: [] }) };
+    },
+  });
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => true });
+  cx.stop_propagation = () => {};
+  cx.timer.after = (_, fn) => { timers.push(fn); return { cancel() {} }; };
+
+  const p = open();
+  p.width = 1280; p.height = 800; p.space = "s"; p.key = JSON.stringify(["s", undefined, ["/dev/launch"]]);
+  const scannedTargets = [];
+  p.scan = (_, _m, _p, target) => scannedTargets.push(target);
+  p.repositories = [{
+    root: "/dev/launch",
+    worktrees: [
+      { root: "/dev/launch", branch: "main", updated: 1000 },
+      { root: "/dev/launch-wt1", branch: "design/launch-journeys", updated: 2000 },
+    ],
+  }];
+  p.trees = [{
+    root: "/dev/launch-wt1", branch: "design/launch-journeys", base: "origin/main",
+    head: "aaa111".padEnd(40, "0"), fork: "ccc333".padEnd(40, "0"), folders: [],
+    files: [{ path: "hero.tsx", status: "M", add: 5, delete: 1 }],
+  }];
+  p.tree = p.trees[0];
+  p.scope = scopeKey("s", p.tree);
+
+  // 1. Compound pill displays canonical repo name ("launch", NOT "launch-wt1") + branch + base
+  p.render(cx);
+  assert.ok(ids.includes("context-bar"));
+  assert.ok(ids.includes("repo-context"));
+  assert.ok(ids.includes("base-chip"));
+  assert.ok(labels.includes("launch"), "Must display canonical repo name instead of worktree folder");
+  assert.ok(labels.includes("design/launch-journeys"));
+  assert.ok(!labels.includes("launch-wt1"), "Top bar must not show linked worktree folder as repo name");
+
+  // 2. Clicking #repo-context opens #context-popover (never teleports to Repos)
+  clicks["repo-context"]({}, cx);
+  assert.equal(p.topPopover, "context");
+  assert.ok(!p.mode, "Must stay in Review and open popover instead of jumping to Repos");
+  ids.length = 0; labels.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("context-popover"));
+  assert.ok(ids.includes("ctx-row-0"), "Unscanned sibling worktree must appear in Worktrees tab");
+  assert.ok(ids.includes("ctx-row-1"));
+
+  // 3. Clicking unscanned sibling worktree triggers scan(cx, true, false, "/dev/launch") and closes popover
+  clicks["ctx-row-0"]({}, cx);
+  assert.equal(p.topPopover, null);
+  assert.equal(scannedTargets.at(-1), "/dev/launch");
+
+  // 4. Searching a non-worktree branch on Worktrees offers cross-tab jump, and Tab switches to Branches lazily
+  p.openTopPopover("context", cx);
+  p.contextSearch.set_value("pricing");
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("ctx-jump-branches"), "Empty worktree search must offer cross-tab branch search");
+  // Simulate Tab key switching to Branches tab while keeping query
+  keyHandlers.at(-1)({ key: "tab", modifiers: {} }, cx);
+  await settle();
+  assert.equal(p.contextTab, "branches");
+  assert.equal(p.contextSearch.value(), "pricing");
+  assert.ok(branchCalls.some(r => r.action === "branches" && r.root === "/dev/launch"));
+
+  // 5. Clicking unchecked-out branch opens read-only branch diff via openBranchDiff without leaving Review
+  p.render(cx);
+  assert.ok(listClicks["context-branches"]);
+  listClicks["context-branches"]("0", cx);
+  await settle();
+  assert.equal(p.topPopover, null);
+  assert.equal(p.mode, null);
+  assert.equal(p.tree.branch, "feat/pricing-v2");
+  assert.equal(p.tree.ref, "refs/heads/feat/pricing-v2");
+  assert.equal(p.tree.baseRef, "refs/remotes/origin/main");
+
+  // 6. Esc closes open popover without closing Markr
+  p.openTopPopover("context", cx);
+  let left = false;
+  p.leave = () => { left = true; };
+  p.dismiss(cx);
+  assert.equal(p.topPopover, null);
+  assert.equal(left, false, "Esc must close popover before leaving Markr");
+});
+
+test("Base popover supports 1-click worktree base change, tree.error recovery, read-only branch re-diff, and Staged sub-view menu", async () => {
+  const ids = [], clicks = {}, listClicks = {}, labels = [];
+  const el = () => {
+    const o = {};
+    let myId = null;
+    const proxy = new Proxy(o, {
+      get: (_, k) => {
+        if (k === "then") return undefined;
+        return (...a) => {
+          if (k === "id") { myId = a[0]; ids.push(a[0]); }
+          else if (k === "on_click" && myId) clicks[myId] = a[0];
+          else if (k === "child" && typeof a[0] === "string") labels.push(a[0]);
+          else if (k === "when" && a[0]) a[1](proxy);
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  };
+  const space = { id: "s", active: true, folder: "/dev/app", tabs: [{ id: "tb", active: true }] };
+  const branchReqs = [];
+  const branchesPayload = {
+    base: "refs/remotes/origin/main",
+    branches: [
+      { ref: "refs/remotes/origin/main", name: "origin/main", remote: true, head: "111".padEnd(40, "0"), updated: 2000 },
+      { ref: "refs/heads/develop", name: "develop", remote: false, head: "222".padEnd(40, "0"), updated: 1900 },
+      { ref: "refs/heads/feat/x", name: "feat/x", remote: false, head: "333".padEnd(40, "0"), updated: 1950 },
+    ],
+  };
+  const { open, cx, settle, stored } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Input: { new: el }, Textarea: { new: el },
+    Scrollbar: { vertical: el }, Select: { new: el }, Popup: { new: el },
+    v_virtual_list: (id, count, _h, _k, renderRange) => {
+      if (count > 0) renderRange({ start: 0, end: count });
+      const l = {
+        size_full: () => l, track_scroll: () => l, role: () => l, accessibility_label: () => l,
+        on_item_click: fn => { listClicks[id] = fn; return el(); },
+      };
+      return l;
+    },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    spaces: () => [space], agents: () => [], terminals: () => [], panes: () => [], focused: () => null,
+    props: () => ({}),
+    layout: () => ({ id: "review-body", type: "stack", active: "review", children: [{ id: "main" }, { id: "review", content: { mod: "markr", props: { role: "panel" } } }] }),
+    exec: async (_, args) => {
+      const req = JSON.parse(args.at(-1));
+      branchReqs.push(req);
+      if (req.action === "branches") return { code: 0, stdout: JSON.stringify(branchesPayload) };
+      if (req.action === "branch") {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            root: req.root, branch: "feat/x", ref: req.ref, head: req.head, commit: req.head,
+            fork: req.baseHead, base: "develop", baseRef: req.baseRef, baseHead: req.baseHead,
+            reason: "Committed changes", folders: [], files: [],
+          }),
+        };
+      }
+      return { code: 0, stdout: JSON.stringify({ trees: [], repositories: [], missing: [], suggestions: [] }) };
+    },
+  });
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => true });
+
+  const p = open();
+  p.width = 1100; p.height = 800; p.space = "s"; p.key = JSON.stringify(["s", undefined, ["/dev/app"]]);
+  const scans = [];
+  p.scan = (_, _m, _p, target) => scans.push(target);
+  p.repositories = [{ root: "/dev/app", worktrees: [{ root: "/dev/app", branch: "feat/x" }] }];
+  p.tree = { root: "/dev/app", branch: "feat/x", base: "origin/main", error: "Bad base ref: typo-branch", folders: [], files: [] };
+  p.bases = [{ root: "/dev/app", branch: "feat/x", base: "typo-branch" }];
+  p.scope = scopeKey("s", p.tree);
+
+  // 1. Base chip remains visible and clickable on tree.error ("Base error") and 1-click Automatic recovers!
+  p.render(cx);
+  assert.ok(ids.includes("base-chip"), "Base chip must stay visible when tree.error is set");
+  assert.ok(labels.includes("Base error"));
+  clicks["base-chip"]({}, cx);
+  await settle();
+  assert.equal(p.topPopover, "base");
+  p.render(cx);
+  assert.ok(ids.includes("base-popover"));
+  // Row 0 is Automatic (value: "")
+  listClicks["base-options"]("0", cx);
+  assert.equal(p.topPopover, null);
+  assert.deepEqual(JSON.parse(stored.get("bases-v1")), [], "Automatic must clear the broken saved base");
+  assert.equal(scans.at(-1), "/dev/app");
+
+  // 2. Read-only branch diff allows switching base branch in 1 click!
+  p.tree = {
+    root: "/dev/app", branch: "feat/x", ref: "refs/heads/feat/x", head: "333".padEnd(40, "0"),
+    commit: "333".padEnd(40, "0"), base: "origin/main", baseRef: "refs/remotes/origin/main",
+    baseHead: "111".padEnd(40, "0"), folders: [], files: [],
+  };
+  p.openTopPopover("base", cx);
+  await settle();
+  const baseList = p.baseItems();
+  const devIdx = baseList.findIndex(b => b.label === "develop");
+  assert.ok(devIdx >= 0, "Base popover must list repo branches for read-only branch diff");
+  p.render(cx);
+  listClicks["base-options"](String(devIdx), cx);
+  await settle();
+  assert.ok(branchReqs.some(r => r.action === "branch" && r.baseRef === "refs/heads/develop"));
+  assert.equal(p.tree.base, "develop");
+
+  // 3. Staged layer shows sub-view menu in base popover
+  p.tree = { root: "/dev/app", branch: "feat/x", base: "HEAD", layer: "staged", folders: [], files: [] };
+  ids.length = 0; labels.length = 0;
+  p.render(cx);
+  assert.ok(labels.includes("Staged"));
+  clicks["base-chip"]({}, cx);
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("sub-full"), "Staged sub-view must offer Return to full branch diff");
+  assert.ok(ids.includes("sub-unstaged"));
+});
+
+test("Add to prompt uses multi-tick pane.focus before terminal.paste and preserves clipboard with warning when focus fails", async () => {
+  const space = { id: "s", active: true, folder: "/repo", tabs: [{ id: "tab", active: true }] };
+  const agent = { space: "s", tab: "tab", address: "t1", app: "antigravity", pane: "p7", status: "idle" };
+  let focusObj = { space: "s", tab: "tab", pane: "p7", terminal: "t1", selection: { start: { row: 0, col: 0 }, end: { row: 0, col: 5 } } };
+  let clipboard = "original-clip";
+  const events = [], notices = [], timers = [];
+  let currentProps = { role: "toggle" };
+  const el = () => new Proxy({}, { get: (_, __, chain) => () => chain });
+  const { open, cx } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Textarea: { new: el },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    props: () => currentProps,
+    layout: () => null,
+    spaces: () => [space], agents: () => [agent],
+    terminals: () => [{ address: "t1", state: "live", created_ms: 1 }],
+    panes: () => [{ pane: "p7", terminal: "t1", tab: "tab", focused: true }],
+    focused: () => focusObj,
+    keys: () => [],
+    terminalRows: () => ({ rows: [{ cells: Array.from("hello!", text => ({ text })) }] }),
+    openOverlay: () => "ov-paste",
+    closeOverlay: id => events.push({ kind: "close", id }),
+    notify: n => notices.push(n),
+    run: (name, args) => events.push({ kind: "run", name, args }),
+    hc: async () => ({ code: 0 }),
+  });
+  cx.read_from_clipboard = () => clipboard;
+  cx.write_to_clipboard = text => { clipboard = text; };
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+  cx.timer.after = (ms, fn) => { timers.push({ ms, fn }); return { cancel() {} }; };
+
+  const toggle = open();
+  // Case 1: Target pane focuses cleanly across separate ticks -> pane.focus fires before terminal.paste, clipboard restored
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov-paste", role: "annotation", token: toggle.constructor.popup.token };
+  const form1 = open();
+  timers.length = 0;
+  form1.comment.set_value("Fix this");
+  form1.appendToPrompt(cx);
+  assert.equal(timers.length, 1, "Must schedule overlay-close settle tick before pasting");
+  assert.ok(!events.some(e => e.name === "terminal.paste"), "Must NOT paste in same tick as closeOverlay/pane.focus");
+  // Tick 1: refocus pane
+  timers.shift().fn(cx);
+  assert.ok(events.some(e => e.name === "pane.focus" && e.args?.pane === "p7"), "Must issue pane.focus with explicit pane id");
+  assert.ok(!events.some(e => e.name === "terminal.paste"), "Must wait one tick after pane.focus before pasting");
+  // Tick 2: verify focused() and paste
+  timers.shift().fn(cx);
+  assert.ok(events.some(e => e.name === "terminal.paste"), "Must run terminal.paste once focus is verified");
+  assert.equal(clipboard, "> hello!\n\nFix this", "Clipboard must stay populated until restore delay");
+  assert.equal(notices.at(-1)?.level, "success");
+  // Tick 3: restore clipboard
+  timers.shift().fn(cx);
+  assert.equal(clipboard, "original-clip", "Original clipboard restored after paste delay");
+  form1.close();
+
+  // Case 2: Focus stays stuck on another terminal -> never paste into wrong target, keep chunk on clipboard & warn honestly
+  events.length = 0; notices.length = 0; timers.length = 0;
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov-paste", role: "annotation", token: toggle.constructor.popup.token };
+  const form2 = open();
+  form2.comment.set_value("Second note");
+  // Simulate focus landing on a different terminal after closeOverlay
+  form2.appendToPrompt(cx);
+  focusObj = { space: "s", tab: "tab", pane: "p99", terminal: "t99" };
+  while (timers.length) timers.shift().fn(cx);
+  assert.ok(!events.some(e => e.name === "terminal.paste"), "Must NOT call terminal.paste when target terminal is not focused");
+  assert.equal(clipboard, "\n\n> hello!\n\nSecond note", "Must preserve chunk on clipboard so user can press Cmd+V");
+  assert.equal(notices.at(-1)?.level, "warning");
+  assert.match(notices.at(-1)?.title || "", /Copied to clipboard/);
+  form2.close();
+  toggle.close();
+});
+
+test("Annotate popup anchors directly to the Annotate button and animates smoothly upward, downward, and when viewport-clamped", async () => {
+  const space = { id: "s", active: true, folder: "/repo", tabs: [{ id: "tab", active: true }] };
+  const agent = { space: "s", tab: "tab", address: "t1", app: "codex", pane: "p1", status: "idle" };
+  let viewport = { width: 1400, height: 900 };
+  const selection = { start: { row: 0, col: 0 }, end: { row: 0, col: 4 } };
+  const focus = { space: "s", tab: "tab", pane: "p1", terminal: "t1", selection: null };
+  let currentProps = { role: "toggle" };
+  const overlays = [], events = {}, timers = [], transitions = [];
+  const el = () => {
+    const o = {};
+    const proxy = new Proxy(o, {
+      get: (_, k) => {
+        if (k === "then") return undefined;
+        return (...a) => {
+          if (k === "on_mouse_down_out" || k === "on_window_mouse_up") events[k] = a.at(-1);
+          if (k === "transition") transitions.push(a[0]);
+          if (k === "when" && a[0]) a[1](proxy);
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  };
+  const { open, cx, settle, stored } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Textarea: { new: el },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => viewport }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    props: () => currentProps,
+    layout: () => null,
+    spaces: () => [space], agents: () => [agent],
+    terminals: () => [{ address: "t1", state: "live", created_ms: 1 }],
+    panes: () => [{ pane: "p1", terminal: "t1", tab: "tab", focused: true }],
+    focused: () => focus,
+    keys: () => [{ section: "terminal", keys: "cmd-shift-a", action: "markr.annotate" }],
+    terminalRows: () => ({ rows: [{ cells: Array.from("hello", text => ({ text })) }] }),
+    exec: async () => ({ code: 0, stdout: "false\n" }),
+    openOverlay: o => { overlays.push(o); return "ov" + overlays.length; },
+    closeOverlay: () => {},
+    notify: () => {},
+    run: () => {},
+  });
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+  cx.timer.after = (_, fn) => { timers.push(fn); return { cancel() {} }; };
+  const flush = () => { while (timers.length) timers.shift()(cx); };
+
+  const toggle = open();
+  toggle.render(cx);
+
+  const openFromSelection = async (x, y) => {
+    overlays.length = 0;
+    transitions.length = 0;
+    focus.selection = null;
+    events.on_mouse_down_out({ button: "left" }, cx);
+    focus.selection = selection;
+    events.on_window_mouse_up({ position: { x, y } }, cx);
+    flush();
+    await settle();
+    const tipOverlay = overlays.at(-1);
+    toggle.annotate(cx);
+    const editorOverlay = overlays.at(-1);
+    currentProps = { ...editorOverlay.props, overlay: "ov-ed" };
+    const form = open();
+    form.render(cx);
+    const reveal = form.popup.reveal;
+    form.close();
+    toggle.constructor.popup = null;
+    currentProps = { role: "toggle" };
+    return { tipOverlay, editorOverlay, reveal, transitions: [...transitions] };
+  };
+
+  // 1. Upper half (not enough room above, room below): editor anchors at tip's top edge (NO downward jump) & animates downward
+  const down = await openFromSelection(400, 220);
+  assert.equal(down.tipOverlay.at.y, 175);
+  assert.equal(down.editorOverlay.at.y, 175, "Downward popup must open directly at the Annotate button, not displaced below the selection");
+  assert.equal(down.editorOverlay.frame, "none", "Downward popup must use frameless reveal animation");
+  assert.ok(down.reveal, "Downward popup must compute a valid reveal geometry");
+  assert.equal(down.reveal.start.y, 0);
+  assert.equal(down.reveal.start.height, 35);
+  assert.ok(down.transitions.includes("height") && down.transitions.includes("width"));
+
+  // 2. Lower half (room above): editor shares tip's bottom edge & animates upward
+  const up = await openFromSelection(400, 600);
+  assert.equal(up.tipOverlay.at.y, 555);
+  assert.equal(up.editorOverlay.at.y + up.editorOverlay.height, up.tipOverlay.at.y + up.tipOverlay.height);
+  assert.equal(up.editorOverlay.frame, "none");
+  assert.ok(up.reveal);
+  assert.equal(up.reveal.start.y + up.reveal.start.height, up.reveal.end.height);
+
+  // 3. Short viewport clamping: editor clamps cleanly inside viewport while still containing tip and animating smoothly
+  viewport = { width: 1200, height: 400 };
+  const clamped = await openFromSelection(300, 220);
+  assert.equal(clamped.tipOverlay.at.y, 175);
+  assert.equal(clamped.editorOverlay.height, 304, "1-line selection must use compact 304px height");
+  assert.equal(clamped.editorOverlay.at.y, 88);
+  assert.equal(clamped.editorOverlay.frame, "none");
+  assert.ok(clamped.reveal, "Viewport-clamped popup must still animate out of the Annotate button");
+  assert.equal(clamped.reveal.start.y, 87);
+  assert.ok(clamped.reveal.start.y + clamped.reveal.start.height <= clamped.reveal.end.height);
+
+  toggle.close();
+});
+
+test("J1 toggle command-bus paste runner survives overlay teardown, handles stale focus.agent, pastes cleanly, and fires success toast", async () => {
+  const space = { id: "s", active: true, folder: "/repo", tabs: [{ id: "tab", active: true }] };
+  const agent = { space: "s", tab: "tab", address: "t1", app: "antigravity", pane: "p7", status: "idle" };
+  // Real Herdr quirk: focused().agent can still hold another agent while focused().terminal is the active terminal!
+  const focus = { space: "s", tab: "tab", pane: "p7", terminal: "t1", shown: null, agent: "t_other", selection: { start: { row: 0, col: 0 }, end: { row: 0, col: 4 } } };
+  let clipboard = "prev-clip";
+  const events = [], notices = [];
+  const cmdWaiters = [];
+  const deliverCmd = name => {
+    const w = cmdWaiters.shift();
+    if (w) w(name);
+  };
+  let currentProps = { role: "toggle" };
+  const el = () => new Proxy({}, { get: (_, __, chain) => () => chain });
+  const { open, cx } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Textarea: { new: el },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1400, height: 900 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    props: () => currentProps,
+    layout: () => null,
+    spaces: () => [space], agents: () => [agent],
+    terminals: () => [{ address: "t1", state: "live", created_ms: 1 }],
+    panes: () => [{ pane: "p7", terminal: "t1", tab: "tab", focused: true }],
+    focused: () => focus,
+    keys: () => [],
+    nextCommand: () => new Promise(resolve => cmdWaiters.push(resolve)),
+    terminalRows: () => ({ rows: [{ cells: Array.from("hello", text => ({ text })) }] }),
+    openOverlay: () => "ov-worker",
+    closeOverlay: id => events.push({ kind: "close", id }),
+    notify: n => notices.push(n),
+    run: (name, args) => {
+      events.push({ kind: "run", name, args, clip: clipboard });
+      if (name === "markr.paste") setTimeout(() => deliverCmd("paste"), 0);
+    },
+  });
+  cx.read_from_clipboard = () => clipboard;
+  cx.write_to_clipboard = text => { clipboard = text; };
+  cx.sleep = async ms => { events.push({ kind: "sleep", ms }); };
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+
+  const toggle = open();
+  assert.equal(toggle.pasteCommandListener, true, "Toggle must register as persistent command-bus paste runner");
+  // Simulate selection capture when focus.agent === "t1" (normal selection state)
+  focus.agent = "t1";
+  toggle.annotate(cx);
+  // After overlay opens, simulate Herdr leaving stale focus.agent on another agent while terminal === "t1"
+  focus.agent = "t_other";
+  currentProps = { overlay: "ov-worker", role: "annotation", token: toggle.constructor.popup.token };
+  const form = open();
+  form.comment.set_value("Fix paste");
+  form.appendToPrompt(cx);
+  // Immediately destroy overlay BEFORE markr.paste arrives at toggle -> must NOT have started c.sleep synchronously!
+  assert.equal(events.some(e => e.kind === "sleep"), false, "Must NOT run c.sleep synchronously inside dying overlay frame");
+  form.close();
+  await new Promise(r => setTimeout(r, 25));
+
+  const pasteEv = events.find(e => e.kind === "run" && e.name === "terminal.paste");
+  assert.ok(pasteEv, "Toggle-owned worker must execute terminal.paste even after overlay closes");
+  assert.equal(pasteEv.clip, "> hello\n\nFix paste");
+  assert.equal(notices.at(-1)?.title, "Added to prompt");
+  assert.equal(clipboard, "prev-clip", "Original clipboard restored after paste delay");
+  toggle.close();
+});
+
+test("J2-J8 journeys: auto-open, Next unreviewed, Plan full-bleed footer, Inbox Open + Send reply, Findings badge, and narrow-screen tiling", async () => {
+  const ids = [], clicks = {}, labels = [], hcCalls = [], timers = [];
+  const el = () => {
+    const o = {};
+    let myId = null;
+    const proxy = new Proxy(o, {
+      get: (_, k) => {
+        if (k === "then") return undefined;
+        return (...a) => {
+          if (k === "id") { myId = a[0]; ids.push(a[0]); }
+          else if (k === "on_click" && myId) clicks[myId] = a[0];
+          else if (k === "child" && typeof a[0] === "string") labels.push(a[0]);
+          else if (k === "when" && a[0]) a[1](proxy);
+          return proxy;
+        };
+      },
+    });
+    return proxy;
+  };
+  const space = { id: "s", active: true, folder: "/dev/app", tabs: [{ id: "tb", active: true }] };
+  const idleAgent = { space: "s", tab: "tb", address: "t5", app: "codex", pane: "p5", status: "idle" };
+  const { open, cx, settle, stored } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Input: { new: el }, Textarea: { new: el }, TextView: { markdown: el },
+    Scrollbar: { vertical: el }, Select: { new: el }, Popup: { new: el },
+    v_virtual_list: (id, count, _h, _k, renderRange) => {
+      if (count > 0) renderRange({ start: 0, end: count });
+      const l = { size_full: () => l, track_scroll: () => l, role: () => l, accessibility_label: () => l, on_item_click: () => el() };
+      return l;
+    },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    spaces: () => [space], agents: () => [idleAgent], terminals: () => [{ address: "t5", state: "live", created_ms: 1 }],
+    panes: () => [{ pane: "p5", terminal: "t5", tab: "tb", focused: true }], focused: () => null,
+    props: () => ({}),
+    layout: () => ({ id: "review-body", type: "stack", active: "review", children: [{ id: "main" }, { id: "review", content: { mod: "markr", props: { role: "panel" } } }] }),
+    notify: () => {},
+    hc: async args => { hcCalls.push(args); return { code: 0 }; },
+    exec: async (_, args) => {
+      const req = JSON.parse(args.at(-1));
+      if (req.action === "threads" && req.share) {
+        return { code: 0, stdout: JSON.stringify({ threads: Object.fromEntries(req.share.map(n => [n.id, { code: "ABCDEFGHJ2", replies: [] }])), replyMode: "cli" }) };
+      }
+      if (req.action === "snapshot") return { code: 0, stdout: JSON.stringify({ id: "snap", skipped: 0, time: Date.now() }) };
+      if (req.action === "preview") return { code: 0, stdout: JSON.stringify({ patch: "@@ -1 +1 @@\n-a\n+b", text: "# Plan" }) };
+      return { code: 0, stdout: JSON.stringify({ trees: [], repositories: [], missing: [], suggestions: [] }) };
+    },
+  });
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => true });
+  cx.timer.after = (_, fn) => { timers.push(fn); return { cancel() {} }; };
+
+  const p = open();
+  p.width = 1200; p.height = 800; p.space = "s"; p.key = JSON.stringify(["s", "t5", ["/dev/app"]]);
+  p.scan = () => {};
+  assert.equal(p.inboxFilter, "open", "Inbox must default to Open filter");
+  assert.equal(p.inspectorScope, "all", "Right Inspector must default to All files scope");
+
+  // 1. Auto-open first file on first render + Findings passive badge + Next unreviewed chip + S stage shortcut
+  const f1 = { path: "a.js", status: "M", unstaged: true, stamp: ["1"], add: 1, delete: 0 };
+  const f2 = { path: "b.js", status: "M", unstaged: true, stamp: ["2"], add: 2, delete: 0 };
+  p.tree = { root: "/dev/app", branch: "feat", base: "origin/main", head: "aaa", fork: "bbb", findingCount: 3, folders: [], files: [f1, f2] };
+  p.scope = scopeKey("s", p.tree);
+  p.render(cx);
+  while (timers.length) timers.shift()(cx);
+  await settle();
+  assert.equal(p.file?.path, "a.js", "Review must auto-open first unreviewed file on initial render");
+  assert.ok(labels.includes("3"), "Passive findingCount badge must render on Findings button before clicking");
+
+  // Mark a.js reviewed -> Next unreviewed button appears and jumps to b.js
+  p.toggleReviewed(cx);
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("next-unreviewed"), "Next unreviewed button must appear after marking file reviewed");
+  clicks["next-unreviewed"]({}, cx);
+  await settle();
+  assert.equal(p.file?.path, "b.js");
+
+  // S shortcut triggers gitStage on unstaged file
+  let stagedPaths = null;
+  p.gitStage = (_, paths) => { stagedPaths = paths; };
+  assert.equal(p.command("stage", cx), true);
+  assert.deepEqual([...stagedPaths], ["b.js"]);
+
+  // 2. Responsive narrow-screen (<860px) mutual exclusion between Files and Inspector
+  p.width = 780;
+  p.setFilesOpen(true);
+  p.setInspectorOpen(true);
+  assert.equal(p.inspectorOpen, true);
+  assert.equal(p.filesOpen, false, "Opening Inspector on narrow split (<860px) must collapse Files sidebar");
+  p.setFilesOpen(true);
+  assert.equal(p.filesOpen, true);
+  assert.equal(p.inspectorOpen, false, "Opening Files on narrow split (<860px) must collapse Inspector");
+
+  // 3. Plan reading mode auto-hides Files sidebar and puts Approve plan / Request changes in Footer
+  p.width = 1200;
+  p.tree = { root: "/dev/app", branch: "plan:spec.md", plan: true, folders: [], files: [{ path: "spec.md", status: "P", stamp: "sha1" }] };
+  p.scope = scopeKey("s", p.tree);
+  p.file = p.tree.files[0];
+  p.preview = { text: "# Spec", stamp: "sha1" };
+  p.markdown = true;
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(!ids.includes("files-pane"), "Single-file Markdown plan must auto-hide left Files sidebar for full reading width");
+  assert.ok(ids.includes("approve"), "Approve plan must live in Review footer bar");
+  assert.ok(ids.includes("request"), "Request changes must live in Review footer bar");
+
+  // 4. Read-only branch contextual bar has Back to worktree + Worktree... + Compare commits in Base popover
+  p.tree = {
+    root: "/dev/app", branch: "feat/ro", ref: "refs/heads/feat/ro", head: "aaa".padEnd(40, "0"),
+    commit: "aaa".padEnd(40, "0"), base: "origin/main", baseRef: "refs/remotes/origin/main",
+    baseHead: "bbb".padEnd(40, "0"), folders: [], files: [f1],
+  };
+  p.scope = scopeKey("s", p.tree);
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("back-worktree"), "Read-only branch must offer Back to worktree");
+  assert.ok(ids.includes("ref-create-wt"), "Read-only branch must offer Worktree...");
+  assert.ok(ids.includes("back-branches"), "Read-only branch must retain back-branches button");
+
+  // 5. Empty Space suggestions surface directly inside #context-popover
+  p.tree = null; p.trees = []; p.repositories = [];
+  p.suggestions = [{ root: "/dev/suggested-repo", count: 2 }];
+  p.openTopPopover("context", cx);
+  ids.length = 0; labels.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("ctx-suggest-0"), "Suggested repos must appear inside #context-popover for empty Spaces");
+  assert.ok(ids.includes("ctx-pin-0"));
+  p.closeTopPopover(cx);
+
+  // 6. Inbox Open default + ready Reply bar (R) + direct Send reply on file thread
+  p.tree = { root: "/dev/app", branch: "feat", base: "origin/main", head: "aaa", fork: "bbb", folders: [], files: [f1] };
+  p.scope = scopeKey("s", p.tree);
+  p.notes = [
+    { id: "open-1", path: "a.js", body: "Check null", anchor: { kind: "lines", side: "new", from: 1, to: 1, label: "L1" }, created: 10 },
+    { id: "done-1", path: "a.js", body: "Fixed", resolved: true, anchor: { kind: "lines", side: "new", from: 2, to: 2, label: "L2" }, created: 5 },
+  ];
+  stored.set("notes-v1:" + p.scope, JSON.stringify(p.notes));
+  p.mode = "inbox";
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("inbox-row-open-1"), "Open thread must show under default Open filter");
+  assert.ok(!ids.includes("inbox-row-done-1"), "Resolved thread must be hidden under default Open filter");
+  assert.ok(p.startSelectedInboxReply(cx), "R shortcut must open reply composer for selected open thread");
+  p.comment.set_value("Please also handle empty string");
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("send-file-reply"), "File-thread reply in Inbox must expose direct Send reply CTA");
+  clicks["send-file-reply"]({}, cx);
+  await settle();
+  assert.equal(hcCalls.length, 1, "Send reply on file thread must deliver directly via hc send");
+  assert.equal(hcCalls[0][0], "send");
+});
+
+test("Codex P0/P1 hardening: strict paste targeting, FIFO queue, clipboard ownership, and working-cycle reset", async () => {
+  const space = { id: "s", active: true, folder: "/repo", tabs: [{ id: "tab", active: true }] };
+  let agent = { space: "s", tab: "tab", address: "t1", app: "antigravity", pane: "p7", status: "idle" };
+  let focus = { space: "s", tab: "tab", pane: "p7", terminal: "t1", shown: "t2", selection: { start: { row: 0, col: 0 }, end: { row: 0, col: 4 } } };
+  let clipboard = "user-clip";
+  const events = [], notices = [];
+  let currentProps = { role: "toggle" };
+  const el = () => new Proxy({}, { get: (_, __, chain) => () => chain });
+  const { open, cx } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Textarea: { new: el },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    props: () => currentProps,
+    layout: () => null,
+    spaces: () => [space], agents: () => [agent],
+    terminals: () => [{ address: "t1", state: "live", created_ms: 1 }, { address: "t2", state: "live", created_ms: 2 }],
+    panes: () => [{ pane: "p7", terminal: "t1", tab: "tab", focused: true }],
+    focused: () => focus,
+    keys: () => [],
+    terminalRows: () => ({ rows: [{ cells: Array.from("hello", text => ({ text })) }] }),
+    openOverlay: () => "ov-p0",
+    closeOverlay: () => {},
+    notify: n => notices.push(n),
+    run: (name, args) => events.push({ name, args, clip: clipboard }),
+  });
+  cx.read_from_clipboard = () => clipboard;
+  cx.write_to_clipboard = text => { clipboard = text; };
+  cx.sleep = async () => {};
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+
+  const toggle = open();
+  // Case 1 (P0): terminal=t1 but shown=t2 MUST NOT paste into t2 (never accept pane match or stale terminal alone)
+  const source = { space: "s", tab: "tab", address: "t1", pane: "p7", app: "antigravity", created: 1 };
+  toggle.schedulePaste(source, "> hello", "user-clip", 1, "idle");
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(events.filter(e => e.name === "terminal.paste").length, 0, "Must refuse paste when focus.shown is a different terminal");
+  assert.equal(notices.at(-1)?.title, "Copied to clipboard");
+
+  // Case 2 (P1): Two queued annotations execute in FIFO order without dropping the first paste
+  events.length = 0; notices.length = 0;
+  focus = { space: "s", tab: "tab", pane: "p7", terminal: "t1", shown: "t1", selection: focus.selection };
+  clipboard = "orig-clip";
+  toggle.constructor.pasteSavedClip = "orig-clip";
+  toggle.constructor.pasteLastWritten = "first";
+  clipboard = "first";
+  toggle.schedulePaste(source, "first", "orig-clip", 1, "idle");
+  toggle.schedulePaste(source, "second", "orig-clip", 2, "idle");
+  await new Promise(r => setTimeout(r, 25));
+  const pasted = events.filter(e => e.name === "terminal.paste").map(e => e.clip);
+  assert.deepEqual(pasted, ["first", "second"], "FIFO worker must deliver both queued pastes in order");
+  assert.equal(clipboard, "orig-clip", "Original clipboard must restore once FIFO queue drains");
+
+  // Case 3 (P1): Clipboard changed by user during focus delay cancels paste without clobbering user text
+  events.length = 0; notices.length = 0;
+  cx.sleep = async () => { clipboard = "user-copied-elsewhere"; };
+  toggle.constructor.pasteLastWritten = "third";
+  toggle.schedulePaste(source, "third", "orig-clip", 3, "idle");
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(events.filter(e => e.name === "terminal.paste").length, 0, "Must cancel paste if user overwrote clipboard");
+  assert.equal(clipboard, "user-copied-elsewhere", "User clipboard text must be preserved");
+  assert.equal(notices.at(-1)?.title, "Paste cancelled");
+
+  // Case 4 (P1): syncPromptDrafts runs on toggle render so an idle -> working -> idle cycle resets draft
+  toggle.recordPromptPaste(source, "idle", 2);
+  assert.equal(toggle.promptDraftFor(source)?.count, 2);
+  agent = { ...agent, status: "working" };
+  toggle.render(cx);
+  agent = { ...agent, status: "idle" };
+  assert.equal(toggle.promptDraftFor(source), null, "Observed working transition must clear prompt draft even if agent returned to idle");
+});
+
+test("Codex P0/P1 Git hardening: stagedCount includes index files matching base, expectedIndexHash rejects drift, trackedOnly skips untracked", t => {
+  const { root, git, write } = fixture(t);
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.invalid");
+  write("a.txt", "base\n");
+  write("b.txt", "base\n");
+  git("add", "."); git("commit", "-m", "init");
+  const branch = git("symbolic-ref", "--short", "HEAD").toString().trim();
+  const head = git("rev-parse", "HEAD").toString().trim();
+  // Stage a.txt and b.txt, then revert a.txt working copy back to base -> a.txt vanishes from `git diff HEAD` yet stays staged!
+  write("a.txt", "staged-change\n");
+  write("b.txt", "staged-b\n");
+  git("add", "a.txt", "b.txt");
+  write("a.txt", "base\n");
+  write("untracked.txt", "new\n");
+
+  const scanned = read({ action: "scan", folders: [root], bases: [], names: [], pinned: [], selected: [] }).trees[0];
+  assert.equal(scanned.stagedCount, 2, "stagedCount must count all files staged in index including reverted-to-base paths");
+  assert.equal(scanned.trackedUnstagedCount, 1, "trackedUnstagedCount must match tracked unstaged files only (excluding untracked)");
+  assert.ok(scanned.indexHash, "scan must expose read-only indexHash");
+
+  // Staging with trackedOnly=true must NOT stage untracked.txt
+  const stageRes = read({ action: "stage", root, branch, head, all: true, trackedOnly: true });
+  assert.equal(stageRes.ok, true);
+  const cachedAfterTracked = git("diff", "--cached", "--name-only").toString().trim().split("\n").filter(Boolean);
+  assert.ok(!cachedAfterTracked.includes("untracked.txt"), "trackedOnly Stage all must never stage invisible untracked files");
+
+  // Out-of-band index change must be rejected by expectedIndexHash on commitStaged
+  git("add", "untracked.txt");
+  const commitErr = read({ action: "commitStaged", root, branch, head, message: "stale", expectedIndexHash: scanned.indexHash });
+  assert.match(commitErr.error || "", /Staged files changed/, "commitStaged must refuse commit when index changed since scan");
+});
+
+test("Codex P1 review/inbox/responsive hardening: folder reveal, filtered groups, no silent reply redirect, plan document open, shared forget, and narrow single-pane", async () => {
+  const space = { id: "s", active: true, folder: "/dev/app", tabs: [{ id: "tab", active: true }] };
+  const agentA = { space: "s", tab: "tab", address: "t1", app: "claude", status: "idle", title: "A" };
+  const agentB = { space: "s", tab: "tab", address: "t2", app: "codex", status: "idle", title: "B" };
+  let liveAgents = [agentA, agentB];
+  const ids = [], labels = [], clicks = {};
+  const stored = new Map();
+  const mkEl = () => {
+    let curId = null;
+    const proxy = new Proxy({}, {
+      get(_, prop) {
+        if (prop === "id") return v => { curId = v; ids.push(v); return proxy; };
+        if (prop === "on_click") return fn => { if (curId) clicks[curId] = fn; return proxy; };
+        if (prop === "child") return v => { if (typeof v === "string") labels.push(v); return proxy; };
+        if (prop === "when") return (cond, fn) => { if (cond) fn(proxy); return proxy; };
+        return () => proxy;
+      },
+    });
+    return proxy;
+  };
+  let lastReq = null;
+  const { open, cx } = await panelFixture({
+    div: mkEl, h_flex: mkEl, v_flex: mkEl, svg: mkEl, Scrollbar: mkEl, v_virtual_list: mkEl,
+    Input: { new: mkEl }, Textarea: { new: mkEl }, TextView: { markdown: mkEl },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    props: () => ({}),
+    layout: () => null,
+    spaces: () => [space], agents: () => liveAgents,
+    terminals: () => liveAgents.map((a, i) => ({ address: a.address, state: "live", created_ms: i + 1 })),
+    panes: () => [{ pane: "p1", terminal: "t1", tab: "tab", focused: true }],
+    focused: () => ({ space: "s", tab: "tab", pane: "p1", terminal: "t1" }),
+    keys: () => [],
+    localStorage: {
+      getItem: k => stored.has(k) ? stored.get(k) : null,
+      setItem: (k, v) => stored.set(k, String(v)),
+      removeItem: k => stored.delete(k),
+    },
+    exec: async (_, args) => {
+      const req = JSON.parse(args[args.length - 1]);
+      lastReq = req;
+      if (req.action === "preview") return { code: 0, stdout: JSON.stringify(req.plan ? { text: "# Plan", stamp: "sha1" } : { patch: "@@ -1 +1 @@\n-a\n+b\n" }) };
+      if (req.action === "history") return { code: 0, stdout: JSON.stringify({ commits: [] }) };
+      if (req.action === "stage") return { code: 0, stdout: JSON.stringify({ ok: true }) };
+      return { code: 0, stdout: JSON.stringify({ trees: [], repositories: [], suggestions: [], missing: [] }) };
+    },
+  });
+  const p = open();
+  p.render(cx);
+  await new Promise(r => setTimeout(r, 5));
+  p.space = "s"; p.width = 1200; p.height = 800;
+
+  // 1. Collapsed folder expands when auto-opening / revealFileInTree + grouped view respects search filter
+  const fDeep = { path: "dir/sub/a.js", old: "dir/sub/a.js", status: "M", add: 2, delete: 0, unstaged: true, stamp: [1] };
+  const fOther = { path: "src/b.js", old: "src/b.js", status: "M", add: 1, delete: 0, unstaged: true, stamp: [2] };
+  p.tree = { root: "/dev/app", branch: "feat", head: "aaa", fork: "bbb", folders: [], files: [fDeep, fOther] };
+  p.scope = scopeKey("s", p.tree);
+  p.filter = { ...p.filter, flat: false, collapsed: true, closed: new Set() };
+  p.revealFileInTree("dir/sub/a.js");
+  assert.ok(p.filter.closed.has("dir") && p.filter.closed.has("dir/sub"), "revealFileInTree must open ancestor folders when collapsed=true");
+  p.filter = { ...p.filter, flat: true, query: "b.js" };
+  const grouped = p.ui().reviewView.buildSourceControlRows(p, p.browser());
+  assert.deepEqual(grouped.rows.filter(r => r.file).map(r => r.file.path), ["src/b.js"], "Grouped Source Control must filter by search query");
+
+  // 2. Next unreviewed must not skip index 0 when active file is filtered out
+  p.filter = { ...p.filter, query: "", progress: "todo" };
+  p.file = fDeep;
+  p.toggleReviewed(cx);
+  assert.equal(p.nextUnreviewed(cx), true);
+  assert.equal(p.file?.path, "src/b.js", "Next unreviewed must pick first remaining file instead of skipping index 0");
+
+  // 3. Compare commits allowed from Staged/Unstaged layers; gitBusy resets even if scope changes mid-stage
+  p.tree = { ...p.tree, layer: "staged" };
+  assert.equal(p.command("range", cx), true, "Compare commits must work from Staged layer");
+  p.tool = null;
+  p.tree = { root: "/dev/app", branch: "feat", head: "aaa", fork: "bbb", folders: [], files: [fDeep] };
+  p.scope = scopeKey("s", p.tree);
+  p.gitStage(cx, ["dir/sub/a.js"]);
+  p.scope = "switched-scope";
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(p.gitBusy, false, "gitBusy must always reset in finally even if worktree scope changed");
+
+  // 4. Reply target must NEVER silently redirect to unrelated agent when original recipient is unavailable
+  liveAgents = [agentB]; // original agentA is gone!
+  const threadWithOriginal = { id: "n1", path: "a.js", body: "Fix", delivery: { status: "Sent", target: { space: "s", address: "t1", app: "claude" } } };
+  assert.equal(p.replyTargetFor(threadWithOriginal), null, "Must never silently redirect reply to unrelated agent when original recipient is unavailable");
+
+  // 5. Ordinary plan opened via Show in diff (rendered=false) still opens in Markdown document mode
+  p.tree = { root: "/dev/app", branch: "plan:spec.md", plan: true, folders: [], files: [{ path: "spec.md", status: "P", stamp: "sha1" }] };
+  p.scope = scopeKey("s", p.tree);
+  p.open(p.tree.files[0], cx, false);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(p.markdown, true, "Ordinary plan must always open in Markdown document mode");
+
+  // 6. Shared forgetCapturedResponse clears both storage and active memory response
+  stored.set("responses:s", JSON.stringify([{ id: "r1", text: "# Captured", captured: 1 }]));
+  p.response = { id: "r1", text: "# Captured" };
+  p.file = { path: "Response.md" };
+  p.mode = "inbox";
+  p.forgetCapturedResponse("r1", cx);
+  assert.equal(p.response, null, "Forgetting a captured response must clear active self.response from memory");
+  assert.deepEqual(JSON.parse(stored.get("responses:s")), []);
+
+  // 7. Responsive resize <860 drops Inspector when Files open, and <580 switches to single-pane navigation
+  p.width = 1200; p.filesOpen = true; p.inspectorOpen = true;
+  p.reconcilePanes(760);
+  assert.equal(p.inspectorOpen, false, "Resizing below 860px must collapse Inspector so 3 panes never overflow");
+  p.width = 480; p.mode = "inbox"; p.narrowInboxView = "list";
+  ids.length = 0;
+  p.render(cx);
+  assert.ok(ids.includes("inbox-list-pane") && !ids.includes("inbox-detail-pane"), "Inbox below 580px must render single pane");
 });

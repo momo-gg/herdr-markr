@@ -262,15 +262,44 @@ def summary(root, branch, head, target, checkpoint=None, *, only=None):
         files[path] = entry
     if checkpoint:
         compare_dirty(root, checkpoint, files)
+    staged_paths, unstaged_paths = set(), set()
+    index_hash = ""
+    if not checkpoint and only is None:
+        raw_status = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=no",
+                         "--ignore-submodules=dirty", optional=True) or ""
+        entries = iter(raw_status.split("\0"))
+        for rec in entries:
+            if len(rec) < 4:
+                continue
+            x, y, rel = rec[0], rec[1], rec[3:]
+            if x in "RC":
+                next(entries, None)
+            if x not in (" ", "?"):
+                staged_paths.add(rel)
+            if y not in (" ", "?"):
+                unstaged_paths.add(rel)
+        cached_paths, index_hash = index_state(root, head)
+        staged_paths.update(cached_paths)
     for f in files.values():
         f["protected"] = private(root, f["path"]) or private(root, f["old"]) or f.get("link", False) or f.get("skipped", False)
         if f["protected"]:
             f.update(add=None, delete=None)
+        if f["path"] in staged_paths:
+            f["staged"] = True
+        if f["path"] in unstaged_paths or f.get("untracked"):
+            f["unstaged"] = True
         f["stamp"] = fingerprint(root, f)
     if branch_at(root) != (branch, head):
         raise ValueError("The branch changed. Refresh to load it.")
-    return dict(root=str(root), branch=branch, head=head, base=base, fork=fork,
-                reason=reason, files=sorted(files.values(), key=lambda f: f["path"]))
+    out = dict(root=str(root), branch=branch, head=head, base=base, fork=fork,
+               reason=reason, files=sorted(files.values(), key=lambda f: f["path"]))
+    if not checkpoint and only is None:
+        out["stagedCount"] = len(staged_paths)
+        out["indexHash"] = index_hash
+        out["trackedUnstagedCount"] = len(unstaged_paths)
+        out["trackedStageableCount"] = sum(1 for p in unstaged_paths if not private(root, p))
+        out["stageableCount"] = sum(1 for f in files.values() if f.get("unstaged") and not f.get("protected"))
+    return out
 
 
 def ignored_files(req):
@@ -495,8 +524,38 @@ def refresh(request):
     return dict(trees=summaries(found, request))
 
 
+def count_findings(space, root, branch, head, fork):
+    if not (space and root and branch and head and fork):
+        return 0
+    path = DATA / "threads.db"
+    if DATA.is_symlink() or path.is_symlink() or not path.is_file():
+        return 0
+    try:
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+        try:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings'").fetchone():
+                return 0
+            scope = json.dumps([space, str(root), branch], ensure_ascii=False, separators=(",", ":"))
+            scope_hash = hashlib.sha256(scope.encode()).hexdigest()
+            review = json.dumps([scope_hash, head, fork])
+            row = db.execute("SELECT COUNT(*) FROM findings WHERE review=?", (review,)).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error, ValueError):
+        return 0
+
+
 def summaries(found, request):
     result = []
+    space = None
+    if request.get("sessionScope"):
+        try:
+            parsed = json.loads(request["sessionScope"])
+            if isinstance(parsed, list) and parsed:
+                space = parsed[0]
+        except ValueError:
+            space = None
     for root, folders in found.items():
         if request.get("changed") is not None and str(root) not in request["changed"]:
             result.append(dict(root=str(root), unchanged=True))
@@ -507,6 +566,10 @@ def summaries(found, request):
             override = next((b["base"] for b in request["bases"]
                              if b["root"] == str(root) and b["branch"] == branch), None)
             item = summary(root, branch, head, override)
+            if space and not item.get("error"):
+                fc = count_findings(space, root, branch, head, item.get("fork"))
+                if fc:
+                    item["findingCount"] = fc
         except (OSError, ValueError) as error:
             item = dict(root=str(root), branch=branch, files=[],
                         error=str(error) if isinstance(error, ValueError) else "Cannot read this worktree.")
@@ -720,6 +783,15 @@ def branch_review(root, req):
                 reason="Committed changes", folders=[], files=committed_files(root, fork, head))
 
 
+def index_state(root, head=None):
+    base = head or git(root, "hash-object", "-t", "tree", "--stdin").strip()
+    raw = git(root, *DIFF, "--cached", "--raw", "--no-abbrev", "-z", base, "--", optional=True) or ""
+    digest = hashlib.sha256(raw.encode("utf-8", "surrogateescape")).hexdigest()[:16] if raw else ""
+    names = git(root, "diff", "--cached", "--name-only", "-z", base, "--", optional=True) or ""
+    staged = [p for p in filter(None, names.split("\0"))]
+    return staged, digest
+
+
 def staged_changes(root, req, paths=()):
     branch,head=branch_at(root)
     if (branch,head)!=(req["branch"],req["head"]):
@@ -740,9 +812,22 @@ def staged_changes(root, req, paths=()):
         f["stamp"]=[req["layer"],f.pop("index_id")]
         if not staged:
             f["stamp"].extend(fingerprint(root,f))
-    return dict(root=str(root),branch=branch,head=head,fork=base,layer=req["layer"],folders=[],
-                base="HEAD" if staged else "Index",files=list(files.values()),
-                reason="Staged" if staged else "Unstaged tracked files")
+    cached_paths, index_hash = index_state(root, head) if not paths else ([], "")
+    out = dict(root=str(root),branch=branch,head=head,fork=base,layer=req["layer"],folders=[],
+               base="HEAD" if staged else "Index",files=list(files.values()),
+               reason="Staged" if staged else "Unstaged tracked files")
+    if not paths:
+        out["stagedCount"] = len(cached_paths)
+        out["indexHash"] = index_hash
+        if not staged:
+            out["trackedUnstagedCount"] = len(files)
+            out["trackedStageableCount"] = sum(1 for f in files.values() if not f.get("protected"))
+        else:
+            raw_u = git(root, "diff", "--name-only", "-z", "--", optional=True) or ""
+            u_paths = [p for p in filter(None, raw_u.split("\0"))]
+            out["trackedUnstagedCount"] = len(u_paths)
+            out["trackedStageableCount"] = sum(1 for p in u_paths if not private(root, p))
+    return out
 
 
 def index_preview(root, req, f, args):
@@ -820,6 +905,114 @@ def manage_checkout(req):
     if git(root,"worktree",*args,optional=True) is None:
         raise ValueError("Git declined this operation. Refresh and check the branch and worktree.")
     return dict(ok=True)
+
+
+def git_write(cwd, *args, use_identity=False):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0",
+               GIT_ALLOW_PROTOCOL="", LC_ALL="C")
+    cmd = ["git", "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false"]
+    if not use_identity:
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        cmd.extend(["-c", "core.hooksPath=" + os.devnull])
+    cmd.extend(args)
+    proc = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode:
+        detail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        msg = detail[0][:220] if detail else "Git declined this operation."
+        raise ValueError(msg)
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def validated_write_root(req):
+    root = Path(req["root"]).resolve()
+    if protected_root(root) or root_of(root) != root:
+        raise ValueError("Invalid checkout.")
+    branch, head = branch_at(root)
+    if (branch, head) != (req.get("branch"), req.get("head")):
+        raise ValueError("The branch changed. Refresh first.")
+    return root, branch, head
+
+
+def stage_files(req):
+    root, _, _ = validated_write_root(req)
+    protect_worktree_filters(root)
+    if req.get("all"):
+        tracked_only = bool(req.get("trackedOnly"))
+        untracked_flag = "--untracked-files=no" if tracked_only else "--untracked-files=all"
+        raw = git(root, "status", "--porcelain=v1", "-z", untracked_flag, "--ignore-submodules=dirty")
+        paths, entries = [], iter(raw.split("\0"))
+        for rec in entries:
+            if len(rec) < 4:
+                continue
+            x, y, rel = rec[0], rec[1], rec[3:]
+            if x in "RC":
+                old = next(entries, None)
+                if old and not private(root, old):
+                    paths.append(old)
+            if (y != " " and y != "?") or (not tracked_only and x == "?"):
+                if not private(root, rel):
+                    paths.append(rel)
+        paths = list(dict.fromkeys(paths))
+        if not paths:
+            raise ValueError("No unprotected unstaged changes to stage.")
+    else:
+        raw_paths = req.get("paths") or []
+        if not isinstance(raw_paths, list) or not 0 < len(raw_paths) <= 500:
+            raise ValueError("Choose at least one file to stage.")
+        paths = []
+        for p in raw_paths:
+            rel = relative(p)
+            if private(root, rel):
+                raise ValueError("Protected paths cannot be staged from Markr.")
+            paths.append(rel)
+    for i in range(0, len(paths), 100):
+        git_write(root, "add", "--", *paths[i:i + 100])
+    return dict(ok=True, count=len(paths))
+
+
+def unstage_files(req):
+    root, _, head = validated_write_root(req)
+    if req.get("all"):
+        if head:
+            git_write(root, "reset", "-q", "HEAD", "--")
+        else:
+            staged = list(filter(None, git(root, "diff", "--cached", "--name-only", "-z", "--").split("\0")))
+            for i in range(0, len(staged), 100):
+                git_write(root, "rm", "--cached", "-q", "--", *staged[i:i + 100])
+        return dict(ok=True)
+    raw_paths = req.get("paths") or []
+    if not isinstance(raw_paths, list) or not 0 < len(raw_paths) <= 500:
+        raise ValueError("Choose at least one file to unstage.")
+    paths = []
+    for p in raw_paths:
+        rel = relative(p)
+        if private(root, rel):
+            raise ValueError("Protected paths cannot be unstaged from Markr.")
+        paths.append(rel)
+    for i in range(0, len(paths), 100):
+        if head:
+            git_write(root, "reset", "-q", "HEAD", "--", *paths[i:i + 100])
+        else:
+            git_write(root, "rm", "--cached", "-q", "--", *paths[i:i + 100])
+    return dict(ok=True, count=len(paths))
+
+
+def commit_staged(req):
+    root, _, head = validated_write_root(req)
+    message = (req.get("message") or "").strip()
+    if not 0 < len(message) <= 4000:
+        raise ValueError("Enter a commit message (up to 4,000 characters).")
+    cached_paths, actual_hash = index_state(root, head)
+    if not cached_paths:
+        raise ValueError("No staged changes to commit.")
+    expected = req.get("expectedIndexHash")
+    if expected is not None and actual_hash != expected:
+        raise ValueError("Staged files changed since the last refresh. Refresh before committing.")
+    git_write(root, "commit", "-m", message, "--", use_identity=True)
+    branch, head = branch_at(root)
+    return dict(ok=True, commit=head, branch=branch)
 
 
 def history(req):
@@ -1275,6 +1468,12 @@ def main():
         response = history(request)
     elif action in ("createWorktree","removeWorktree"):
         response=manage_checkout(request)
+    elif action == "stage":
+        response = stage_files(request)
+    elif action == "unstage":
+        response = unstage_files(request)
+    elif action == "commitStaged":
+        response = commit_staged(request)
     elif action == "measure":
         response = measure(Path(request["root"]))
     elif action == "ignored":

@@ -13,12 +13,13 @@ export const shortcuts = [
   ["save","Send session note or save file comment","Cmd+Enter"],["escape","Close interaction","Esc"],
   ["help","Keyboard shortcuts","?"],["review","Toggle reviewed","V"],
   ["thread","Next unresolved thread","N"],["settings","Review settings",""],
-  ["outline","Document outline",""],["worktree","Find worktree",""],["share","Review and send to agent",""],
-  ["inbox","Agents in this Space",""],["associate","Link agent to this worktree",""],["previous","Previous worktree",""],
+  ["outline","Document outline",""],["worktree","Switch worktree or branch",""],["share","Review and send to agent",""],
+  ["inbox","Open Inbox",""],["associate","Link agent to this worktree",""],["previous","Previous worktree",""],
   ["patch","Open patch file",""],["sequence","Continuous review",""],
   ["milestone","Save review snapshot",""],["rounds","Review rounds",""],["turn","Watch next agent turn",""],
   ["editor","Open file in editor",""],["history","Review local commit",""],["range","Compare commits",""],
-  ["staged","Review staged changes",""],["unstaged","Review unstaged tracked changes",""]
+  ["staged","Review staged changes",""],["unstaged","Review unstaged tracked changes",""],
+  ["stage","Stage or unstage current file","S"]
 ];
 
 const defaults=Object.fromEntries(shortcuts.map(([id,,label])=>
@@ -343,6 +344,15 @@ export function browseFiles(files, {query = "", status, flat, closed, collapsed,
     level.push({file, path:file.path, name:fileName(file.path), depth, value, role:kind});
   }
   const descending = sort === "path" ? !!reverse : !reverse;
+  const filtered = [];
+  function collectOrder(level) {
+    level.sort((a,b) => Number(!!b.children) - Number(!!a.children) ||
+      compareBy(a.value,b.value,descending) || compareBy(a.path,b.path,false));
+    for (const row of level) {
+      if (row.file) filtered.push(row.file);
+      else if (row.children) collectOrder(row.children);
+    }
+  }
   function visit(level) {
     level.sort((a,b) => Number(!!b.children) - Number(!!a.children) ||
       compareBy(a.value,b.value,descending) || compareBy(a.path,b.path,false));
@@ -354,13 +364,16 @@ export function browseFiles(files, {query = "", status, flat, closed, collapsed,
       }
     }
   }
+  collectOrder(root);
   visit(root);
   if (generated.length) {
     rows.push({name:"Generated",depth:0,closed:!generatedOpen,count:generated.length,
       generated:totals(generated.map(item=>item.file))});
+    generated.sort((a,b) => compareBy(a.value,b.value,descending) || compareBy(a.path,b.path,false));
+    for (const row of generated) filtered.push(row.file);
     if (generatedOpen) visit(generated);
   }
-  return {rows, count, folders, roles};
+  return {rows, count, folders, roles, filtered};
 }
 
 export function diffRows(preview) {
@@ -425,7 +438,9 @@ function lineBreaks(text,columns) {
     for (let start=0; start+columns<text.length;) {
       const chunk=text.slice(start,start+columns);
       const space=chunk.lastIndexOf(" ")+1;
-      start+=space>=columns*0.7 ? space : columns;
+      const sep=space>=columns*0.55 ? space :
+        Math.max(chunk.lastIndexOf("."),chunk.lastIndexOf(","),chunk.lastIndexOf("/"),chunk.lastIndexOf("("))+1;
+      start+=sep>=columns*0.6 ? sep : columns;
       ends.push(start);
     }
   } else {
@@ -715,6 +730,34 @@ export function locate(text, anchor) {
 
 export function conversation(note) {
   return [...(note.replies || []), ...(note.agentReplies || [])].sort((a,b) => a.time - b.time);
+}
+
+export function cleanQuote(quote) {
+  const trimmed = String(quote ?? "").replace(/\r\n?/g, "\n")
+    .replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, "");
+  if (!trimmed) return "";
+  const lines = trimmed.split("\n");
+  const nonEmpty = lines.filter(l => /\S/.test(l));
+  let prefix = nonEmpty.length ? nonEmpty[0].match(/^[ \t]*/)[0] : "";
+  for (const line of nonEmpty.slice(1)) {
+    let k = 0;
+    while (k < prefix.length && line[k] === prefix[k]) k++;
+    prefix = prefix.slice(0, k);
+    if (!prefix) break;
+  }
+  const shared = prefix.length;
+  return lines.map(l => (shared && l.startsWith(prefix) ? l.slice(shared) : l).trimEnd()).join("\n");
+}
+
+export function formatPromptSnippet(quote, comment, { append = false } = {}) {
+  const cleaned = cleanQuote(quote);
+  const body = String(comment ?? "").replace(/\r\n?/g, "\n").trim();
+  const quoted = cleaned
+    ? cleaned.split("\n").map(line => (line.length ? "> " + line : ">")).join("\n")
+    : "";
+  const piece = quoted && body ? quoted + "\n\n" + body : quoted || body;
+  if (!piece) return "";
+  return (append ? "\n\n" : "") + piece;
 }
 
 export function feedback(tree, notes, helper) {
