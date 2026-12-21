@@ -1544,6 +1544,11 @@ export default class Markr extends View {
   async executePaste(c, job) {
     const { source, chunk, prevClip, count, mac, agentStatus } = job;
     const findPane = () => panes().find(p => p.terminal === source.address || (source.pane && p.pane === source.pane));
+    const snapshotScroll = () => {
+      const s = findPane()?.scroll;
+      return s && s.from_bottom > 0 ? { total: s.total, offset: s.offset, len: s.len, from_bottom: s.from_bottom } : null;
+    };
+    const savedScroll = job.savedScroll !== undefined ? job.savedScroll : snapshotScroll();
     const focusTarget = () => {
       const targetPane = findPane();
       run("agent.focus", { terminal: source.address });
@@ -1601,10 +1606,37 @@ export default class Markr extends View {
       notifyFallback();
       return;
     }
+    const scrollBeforePaste = savedScroll || snapshotScroll();
     run("terminal.paste");
+    if (scrollBeforePaste && scrollBeforePaste.from_bottom > 0) {
+      run("terminal.scroll", { terminal: source.address, lines: -scrollBeforePaste.from_bottom });
+    }
     this.recordPromptPaste(source, agentStatus, count);
     notifyAdded();
-    await c.sleep(Markr.pasteQueue.length > 0 ? 150 : 450);
+    if (scrollBeforePaste && scrollBeforePaste.from_bottom > 0) {
+      let expectedOffset = scrollBeforePaste.offset;
+      let lastTotal = scrollBeforePaste.total;
+      const syncScroll = (onlyIfSnappedOrGrew = false) => {
+        const cur = findPane()?.scroll;
+        if (!cur) return;
+        const maxOffset = Math.max(0, cur.total - cur.len);
+        const targetOffset = Math.max(0, Math.min(scrollBeforePaste.offset, maxOffset));
+        const snappedOrGrew = cur.from_bottom === 0 || cur.total !== lastTotal;
+        if (onlyIfSnappedOrGrew && !snappedOrGrew) return;
+        const delta = targetOffset - cur.offset;
+        if (delta !== 0) run("terminal.scroll", { terminal: source.address, lines: delta });
+        expectedOffset = targetOffset;
+        lastTotal = cur.total;
+      };
+      await c.sleep(40);
+      syncScroll(false);
+      await c.sleep(80);
+      const cur2 = findPane()?.scroll;
+      if (cur2 && cur2.offset !== expectedOffset) syncScroll(true);
+      await c.sleep(Markr.pasteQueue.length > 0 ? 30 : 330);
+    } else {
+      await c.sleep(Markr.pasteQueue.length > 0 ? 150 : 450);
+    }
     if (Markr.pasteQueue.length === 0) {
       const restore = typeof Markr.pasteSavedClip === "string" ? Markr.pasteSavedClip : prevClip;
       Markr.pasteSavedClip = undefined;
@@ -1619,8 +1651,14 @@ export default class Markr extends View {
     }
   }
 
-  schedulePaste(source, chunk, prevClip, count = 1, agentStatus = "idle") {
+  schedulePaste(source, chunk, prevClip, count = 1, agentStatus = "idle", savedScroll = undefined) {
     const findPane = () => panes().find(p => p.terminal === source.address || (source.pane && p.pane === source.pane));
+    const resolvedScroll = savedScroll !== undefined
+      ? savedScroll
+      : (() => {
+          const s = findPane()?.scroll;
+          return s && s.from_bottom > 0 ? { total: s.total, offset: s.offset, len: s.len, from_bottom: s.from_bottom } : null;
+        })();
     const focusTarget = () => {
       const targetPane = findPane();
       run("agent.focus", { terminal: source.address });
@@ -1636,7 +1674,7 @@ export default class Markr extends View {
     // (never synchronously inside the dying overlay call frame, which cancels c.sleep()).
     const commandHost = [...Markr.hosts].find(h => h?.pasteCommandListener);
     if (commandHost) {
-      Markr.pasteQueue.push({ source, chunk, prevClip, count, mac: this.mac, agentStatus });
+      Markr.pasteQueue.push({ source, chunk, prevClip, count, mac: this.mac, agentStatus, savedScroll: resolvedScroll });
       run("markr.paste");
       return;
     }
@@ -1644,7 +1682,7 @@ export default class Markr extends View {
     // Secondary async path (unit tests with toggle cx.sleep but without nextCommand bus).
     const asyncHost = [...Markr.hosts].find(h => h?.toggle && typeof h?.hostCx?.spawn === "function" && typeof h?.hostCx?.sleep === "function");
     if (asyncHost) {
-      Markr.pasteQueue.push({ source, chunk, prevClip, count, mac: this.mac, agentStatus });
+      Markr.pasteQueue.push({ source, chunk, prevClip, count, mac: this.mac, agentStatus, savedScroll: resolvedScroll });
       if (!Markr.pasteRunning) {
         Markr.pasteRunning = true;
         asyncHost.hostCx.spawn(async c => { await asyncHost.drainPasteQueue(c); });
@@ -1653,6 +1691,11 @@ export default class Markr extends View {
     }
 
     // Fallback path (headless unit tests / non-docked layouts without toggle worker).
+    const restoreScrollNow = () => {
+      if (resolvedScroll && resolvedScroll.from_bottom > 0) {
+        run("terminal.scroll", { terminal: source.address, lines: -resolvedScroll.from_bottom });
+      }
+    };
     const finishRestore = c => {
       if (typeof prevClip !== "string") return;
       try {
@@ -1708,6 +1751,7 @@ export default class Markr extends View {
                 }
               } catch { /* clipboard already holds chunk */ }
               run("terminal.paste");
+              restoreScrollNow();
               this.recordPromptPaste(source, agentStatus, count);
               notifyAdded();
               c2.timer.after(380, restoreCx => finishRestore(restoreCx));
@@ -1722,6 +1766,7 @@ export default class Markr extends View {
     }
     if (this.isPasteTargetFocused(source)) {
       run("terminal.paste");
+      restoreScrollNow();
       this.recordPromptPaste(source, agentStatus, count);
       notifyAdded();
     } else {
@@ -1754,6 +1799,10 @@ export default class Markr extends View {
     const prevCount = (existing?.count || 0) + queuedForSource;
     const chunk = formatPromptSnippet(anchor?.quote ?? "", body, { append: prevCount > 0 });
     if (!chunk) return;
+    const targetPane = panes().find(p => p.terminal === source.address || (source.pane && p.pane === source.pane));
+    const savedScroll = targetPane?.scroll && targetPane.scroll.from_bottom > 0
+      ? { total: targetPane.scroll.total, offset: targetPane.scroll.offset, len: targetPane.scroll.len, from_bottom: targetPane.scroll.from_bottom }
+      : null;
     const prevClip = cx?.read_from_clipboard?.();
     if (Markr.pasteQueue.length === 0 && !Markr.pasteRunning) {
       Markr.pasteSavedClip = prevClip;
@@ -1763,7 +1812,7 @@ export default class Markr extends View {
     this.comment?.blur?.();
     Markr.popup = null;
     closeOverlay(this.overlay);
-    this.schedulePaste(source, chunk, prevClip, prevCount + 1, agent.status);
+    this.schedulePaste(source, chunk, prevClip, prevCount + 1, agent.status, savedScroll);
   }
 
   listenForCommands(cx) {

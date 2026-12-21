@@ -5053,3 +5053,111 @@ test("Codex P1 review/inbox/responsive hardening: folder reveal, filtered groups
   p.render(cx);
   assert.ok(ids.includes("inbox-list-pane") && !ids.includes("inbox-detail-pane"), "Inbox below 580px must render single pane");
 });
+
+test("Add to prompt preserves terminal scrollback offset when scrolled up, corrects prompt growth, and skips bottom/alt-screen", async () => {
+  const space = { id: "s", active: true, folder: "/repo", tabs: [{ id: "tab", active: true }] };
+  const agent = { space: "s", tab: "tab", address: "t1", app: "antigravity", pane: "p7", status: "idle" };
+  const focus = { space: "s", tab: "tab", pane: "p7", terminal: "t1", shown: null, agent: "t1", selection: { start: { row: 0, col: 0 }, end: { row: 0, col: 5 } } };
+  let paneScroll = { total: 460, offset: 300, len: 40, from_bottom: 120 };
+  let clipboard = "orig-clip";
+  const events = [], cmdWaiters = [];
+  let sleepCount = 0;
+  let onSleep = null;
+  let currentProps = { role: "toggle" };
+  const el = () => new Proxy({}, { get: (_, __, chain) => () => chain });
+  const { open, cx } = await panelFixture({
+    div: el, h_flex: el, v_flex: el, svg: el, Textarea: { new: el },
+    window: Object.assign(() => ({ active: true, visible: true, platform: "macos" }), { viewport_size: () => ({ width: 1200, height: 800 }) }),
+    settings: () => ({ zoom: 1 }),
+    theme: () => new Proxy({}, { get: () => "#888888" }),
+    props: () => currentProps,
+    layout: () => null,
+    spaces: () => [space], agents: () => [agent],
+    terminals: () => [{ address: "t1", state: "live", created_ms: 1 }],
+    panes: () => [{ pane: "p7", terminal: "t1", tab: "tab", focused: true, scroll: paneScroll }],
+    focused: () => focus,
+    keys: () => [],
+    nextCommand: () => new Promise(resolve => cmdWaiters.push(resolve)),
+    terminalRows: () => ({ rows: [{ cells: Array.from("hello!", text => ({ text })) }] }),
+    openOverlay: () => "ov-scroll",
+    closeOverlay: () => {},
+    notify: () => {},
+    run: (name, args) => {
+      events.push({ name, args });
+      if (name === "markr.paste") {
+        setTimeout(() => { const w = cmdWaiters.shift(); if (w) w("paste"); }, 0);
+      } else if (name === "terminal.paste" && paneScroll) {
+        // Simulate Ghostty snapping viewport to bottom on paste
+        paneScroll = { ...paneScroll, offset: paneScroll.total - paneScroll.len, from_bottom: 0 };
+      } else if (name === "terminal.scroll" && paneScroll && typeof args?.lines === "number") {
+        const maxOff = Math.max(0, paneScroll.total - paneScroll.len);
+        const nextOff = Math.max(0, Math.min(maxOff, paneScroll.offset + args.lines));
+        paneScroll = { ...paneScroll, offset: nextOff, from_bottom: maxOff - nextOff };
+      }
+    },
+  });
+  cx.read_from_clipboard = () => clipboard;
+  cx.write_to_clipboard = text => { clipboard = text; };
+  cx.sleep = async ms => {
+    sleepCount++;
+    if (onSleep) onSleep(ms, sleepCount);
+  };
+  cx.focus_handle = () => ({ focus() {}, is_focused: () => false });
+
+  const toggle = open();
+
+  // Case 1: Scrolled up + prompt grows by 4 lines after paste -> restores exact top offset 300
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov-scroll", role: "annotation", token: toggle.constructor.popup.token };
+  const form1 = open();
+  form1.comment.set_value("Check this");
+  onSleep = ms => {
+    if (ms === 80 && paneScroll) {
+      // Simulate agent CLI redrawing taller prompt (+4 lines) and shifting offset by +4
+      paneScroll = { total: 464, offset: 304, len: 40, from_bottom: 120 };
+    }
+  };
+  form1.appendToPrompt(cx);
+  await new Promise(r => setTimeout(r, 30));
+  const scrolls1 = events.filter(e => e.name === "terminal.scroll");
+  assert.ok(scrolls1.length >= 2, "Must immediately restore scroll after paste and correct prompt-growth drift");
+  assert.deepEqual({ ...scrolls1[0].args }, { terminal: "t1", lines: -120 });
+  assert.equal(paneScroll.offset, 300, "Final viewport offset must stay locked to original reading line");
+
+  // Case 2: User manually scrolls during the 80ms follow-up window -> must NOT yank user back
+  events.length = 0;
+  paneScroll = { total: 460, offset: 300, len: 40, from_bottom: 120 };
+  onSleep = ms => {
+    if (ms === 80 && paneScroll) {
+      // User manually scrolls up 50 more lines while total stays unchanged
+      paneScroll = { total: 460, offset: 250, len: 40, from_bottom: 170 };
+    }
+  };
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov-scroll", role: "annotation", token: toggle.constructor.popup.token };
+  const form2 = open();
+  form2.comment.set_value("Second note");
+  form2.appendToPrompt(cx);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(paneScroll.offset, 250, "Must never override manual user scrolling when total did not grow and not at bottom");
+
+  // Case 3: Already at bottom (from_bottom === 0) -> must NOT call terminal.scroll
+  events.length = 0; onSleep = null;
+  paneScroll = { total: 460, offset: 420, len: 40, from_bottom: 0 };
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov-scroll", role: "annotation", token: toggle.constructor.popup.token };
+  const form3 = open();
+  form3.appendToPrompt(cx);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(events.filter(e => e.name === "terminal.scroll").length, 0, "Must not call terminal.scroll when already at bottom");
+
+  // Case 4: Alternate screen (scroll === null) -> must NOT call terminal.scroll
+  events.length = 0;
+  paneScroll = null;
+  toggle.annotate(cx);
+  currentProps = { overlay: "ov-scroll", role: "annotation", token: toggle.constructor.popup.token };
+  const form4 = open();
+  form4.appendToPrompt(cx);
+  await new Promise(r => setTimeout(r, 30));
+  assert.equal(events.filter(e => e.name === "terminal.scroll").length, 0, "Must not call terminal.scroll on alternate screen");
+});
